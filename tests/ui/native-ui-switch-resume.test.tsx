@@ -1,12 +1,17 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AppBootstrap } from '../../src/App';
+import type { BackendRegistry, GatewayTarget } from '../../src/backends/types';
 import { nativeSwitchStore } from '../../src/native-ui/switch-store';
-const server = vi.hoisted(() => ({ requests: [] as Array<{ method: string; params: any }>, options: null as any, client: null as any, readOnly: false }));
+const server = vi.hoisted(() => ({ requests: [] as Array<{ method: string; params: any }>, options: null as any, client: null as any, readOnly: false, readTurnDetails: null as (() => Promise<unknown>) | null }));
 const restoredSettings = { model: 'local-model', effort: 'high', serviceTier: 'priority', permissions: ':workspace', approvalPolicy: 'never' as const, approvalsReviewer: 'auto_review' as const };
 const remoteSettings = { model: 'server-model', reasoningEffort: 'low', serviceTier: null, approvalPolicy: 'on-request', approvalsReviewer: 'user', activePermissionProfile: { id: ':read-only' } };
 const turn = { id: 'server-turn', status: 'completed', items: [{ id: 'server-message', type: 'agentMessage', phase: 'final_answer', text: '服务器恢复的消息' }] };
+const remoteTarget: GatewayTarget = {
+ reference: { mode: 'remote', gatewayId: 'host', account: { accountId: 'account', accountUserId: 'user' }, target: { environmentId: 'env', installationId: 'install' } },
+ name: '设备', online: true, busy: false, isGatewayHost: true,
+};
 vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManager: class {
  constructor(private options: any) { server.options = options; }
  client() { return server.client; } socket() { return null; } close() {} reconnect() {}
@@ -26,7 +31,10 @@ vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManag
     return { ...remoteSettings, thread: { id: 'restored-thread', cwd: '/project', turns: [] }, initialTurnsPage: { data: [turn], nextCursor: null } };
    }
    if (method === 'thread/read') return { thread: { id: 'restored-thread', cwd: '/project', turns: [] } };
-   if (method === 'thread/turns/list') return { data: [turn], nextCursor: null };
+   if (method === 'thread/turns/list') {
+    if (params.itemsView === 'full' && server.readTurnDetails) return server.readTurnDetails();
+    return { data: [server.readTurnDetails ? { ...turn, itemsView: 'summary' } : turn], nextCursor: null };
+   }
    return { data: [], items: [], marketplaces: [], nextCursor: null };
   } };
   server.client = client;
@@ -35,16 +43,18 @@ vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManag
 } }));
 const snapshots: any[] = [];
 function command(id: string, name: string, params: Record<string, unknown> = {}) { window.dispatchEvent(new CustomEvent('codex-mobile-native-command', { detail: { id, name, params } })); }
-afterEach(() => { cleanup(); localStorage.clear(); snapshots.length = 0; server.requests = []; server.client = null; server.options = null; server.readOnly = false; for (const key of ['__CODEX_IOS_HOST__', '__CODEX_NATIVE_UI__', 'webkit', 'codexMobilePublishNativeSnapshot', 'codexMobileNativePreference', 'codexMobileNativePreferenceComplete']) delete (window as any)[key]; vi.unstubAllGlobals(); });
-async function setup(readOnly: boolean, options: { newChat?: boolean; cwd?: string | null; native?: boolean; projects?: string[] } = {}) {
+afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.clear(); snapshots.length = 0; server.requests = []; server.client = null; server.options = null; server.readOnly = false; server.readTurnDetails = null; for (const key of ['__CODEX_IOS_HOST__', '__CODEX_NATIVE_UI__', 'webkit', 'codexMobilePublishNativeSnapshot', 'codexMobileNativePreference', 'codexMobileNativePreferenceComplete']) delete (window as any)[key]; vi.unstubAllGlobals(); });
+async function setup(readOnly: boolean, options: { newChat?: boolean; cwd?: string | null; native?: boolean; remote?: boolean; projects?: string[] } = {}) {
  server.readOnly = readOnly; vi.stubGlobal('indexedDB', new IDBFactory());
  Object.assign(window, { __CODEX_IOS_HOST__: true, __CODEX_NATIVE_UI__: options.native ?? true, webkit: { messageHandlers: { nativeUI: { postMessage(message: any) { if (message.type === 'nativePreference') { const complete = (window as any).codexMobileNativePreferenceComplete; queueMicrotask(() => complete({ id: message.id, enabled: message.enabled ?? true, active: true })); } } } } }, codexMobilePublishNativeSnapshot: (snapshot: any) => snapshots.push(snapshot) });
  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ projects: options.projects ?? [], projectlessThreadIds: [], items: [] }))));
- const registry = { version: 1 as const, selectedBackendId: 'a', backends: [{ id: 'a', hostId: 'host', name: '设备', enabled: true, order: 0, baseUrl: 'https://gateway.invalid', token: '' }] };
+ const registry: BackendRegistry = { version: 1, selectedBackendId: 'a', backends: [{ id: 'a', hostId: 'host', name: '设备', enabled: true, order: 0, baseUrl: 'https://gateway.invalid', token: '', ...(options.remote ? { gatewayMode: 'remote', remoteTargets: [remoteTarget] } : {}) }] };
  const thread = options.newChat ? { id: '', cwd: options.cwd ?? null } : { id: 'restored-thread', cwd: '/project' };
  await nativeSwitchStore.save({ version: 1, registry, storage: {}, workspaces: [{ backendId: 'a', backendName: '设备', cwd: thread.cwd, text: '不自动发送的恢复输入', thread, images: [], files: [], settings: restoredSettings }] });
  render(<AppBootstrap initialRegistry={registry} />);
+ if (options.remote && options.native === false) fireEvent.click(await screen.findByRole('button', { name: '关闭会话列表' }));
  if (options.newChat) await screen.findByRole('textbox', { name: '向 Codex 提问' });
+ else if (options.native === false) await screen.findByText('服务器恢复的消息');
  else await waitFor(() => expect(snapshots.at(-1)?.messages.some((message: any) => message.text === '服务器恢复的消息')).toBe(true));
 }
 it.each([false, true])('已有线程首轮resume保持本地恢复设置，同时接收服务器消息与只读状态=%s', async readOnly => {
@@ -55,6 +65,26 @@ it.each([false, true])('已有线程首轮resume保持本地恢复设置，同�
  expect((await nativeSwitchStore.load())?.workspaces[0].settings).toEqual(restoredSettings);
  expect(server.requests.some(request => ['thread/settings/update', 'thread/start', 'turn/start'].includes(request.method))).toBe(false);
 });
+it('只读网页持续更新摘要，同一批已完成回合仅回填一次详情', async () => {
+ const result = { data: [{ id: turn.id, changeStatsUnavailable: true, commentaryItems: [{ id: 'commentary', type: 'agentMessage', phase: 'commentary', text: '恢复的执行过程' }] }] };
+ let finish!: (value: typeof result) => void;
+ const details = new Promise<typeof result>(resolve => { finish = resolve; });
+ const readDetails = vi.fn(() => details);
+ server.readTurnDetails = readDetails;
+ vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+ await setup(true, { native: false, remote: true });
+ await waitFor(() => expect(readDetails).toHaveBeenCalledOnce());
+ const summaryReads = () => server.requests.filter(request => request.method === 'thread/turns/list' && request.params.itemsView === 'summary').length;
+ const initialSummaryReads = summaryReads();
+ await waitFor(() => expect(summaryReads()).toBeGreaterThan(initialSummaryReads), { timeout: 4_000 });
+ expect(readDetails).toHaveBeenCalledOnce();
+ await act(async () => finish(result));
+ fireEvent.click(await screen.findByRole('button', { name: /之前的 1 条消息/ }));
+ expect(screen.getByText('恢复的执行过程')).toBeVisible();
+ const recoveredSummaryReads = summaryReads();
+ await waitFor(() => expect(summaryReads()).toBeGreaterThan(recoveredSummaryReads), { timeout: 4_000 });
+ expect(readDetails).toHaveBeenCalledOnce();
+}, 12_000);
 it('首次恢复设置只消费一次，后续普通重连继续同步服务器线程设置', async () => {
  await setup(false);
  await act(async () => { server.options.onReady('a', server.client); });

@@ -530,6 +530,10 @@ function BackendWorkspace({
   const openSequenceRef = useRef(0);
   const scopedPermissionsRef = useRef<{ client: AppServerClient; sequence: number } | null>(null);
   const commentaryRecoveryRef = useRef<{ client: AppServerClient; key: string; promise: Promise<void> } | null>(null);
+  const turnDetailsRequestsRef = useRef(new Map<string, {
+    client: AppServerClient;
+    promise: ReturnType<typeof loadTurnChangeStatsPage>;
+  }>());
   const olderTurnsCursorRef = useRef<string | null>(null);
   const olderTurnsGenerationRef = useRef(0);
   const olderTurnsLoadingRef = useRef(false);
@@ -1221,7 +1225,9 @@ function BackendWorkspace({
     const turnsNeedingBackfill = latestTurns.filter((turn: AnyRecord) =>
       turn.itemsView === "summary" &&
       !activeRef.current?.turns?.some((currentTurn: AnyRecord) =>
-        currentTurn.id === turn.id && currentTurn.loadedChangeStats &&
+        currentTurn.id === turn.id &&
+        (currentTurn.loadedChangeStats ||
+          (backend.gatewayMode === "remote" && typeof currentTurn.loadedMediaStatus === "string")) &&
         currentTurn.loadedMediaStatus === turn.status &&
         !["inProgress", "in_progress", "running"].includes(String(turn.status ?? "")),
       ),
@@ -1230,7 +1236,7 @@ function BackendWorkspace({
       void backfillTurnChangeStats(
         client,
         threadId,
-        turnsNeedingBackfill.map((turn: AnyRecord) => String(turn.id)),
+        turnsNeedingBackfill,
         () => isLatest() && client === clientRef.current &&
           String(activeRef.current?.id ?? "") === threadId,
         undefined,
@@ -2473,15 +2479,27 @@ function BackendWorkspace({
   async function backfillTurnChangeStats(
     client: AppServerClient,
     threadId: string,
-    turnIds: string[],
+    turns: AnyRecord[],
     isCurrent: () => boolean,
     cursor?: string,
     limit = 5,
   ) {
+    if (!turns.length) return;
+    const turnIds = turns.map((turn) => String(turn.id));
     const targetIds = new Set(turnIds);
+    const key = JSON.stringify([threadId, cursor, limit, turns.map((turn) => [turn.id, turn.status])]);
+    const requests = turnDetailsRequestsRef.current;
+    let pending = requests.get(key);
+    if (pending?.client !== client) {
+      const promise = loadTurnChangeStatsPage(client, threadId, cursor, limit).finally(() => {
+        if (requests.get(key)?.promise === promise) requests.delete(key);
+      });
+      pending = { client, promise };
+      requests.set(key, pending);
+    }
     try {
-      const stats = await loadTurnChangeStatsPage(client, threadId, cursor, limit);
-      if (!isCurrent()) return;
+      const stats = await pending.promise;
+      if (client !== clientRef.current || !isCurrent()) return;
       setActive((current) =>
         current?.id === threadId
           ? {
@@ -2491,7 +2509,7 @@ function BackendWorkspace({
           : current,
       );
     } catch {
-      if (!isCurrent()) return;
+      if (client !== clientRef.current || !isCurrent()) return;
       setActive((current) =>
         current?.id === threadId
           ? {
@@ -2541,7 +2559,7 @@ function BackendWorkspace({
       void backfillTurnChangeStats(
         client,
         threadId,
-        page.turns.map((turn: AnyRecord) => String(turn.id)),
+        page.turns,
         () => generation === olderTurnsGenerationRef.current &&
           String(activeRef.current?.id ?? "") === threadId,
         cursor,
@@ -2683,7 +2701,7 @@ function BackendWorkspace({
       void backfillTurnChangeStats(
         client,
         threadId,
-        (session.thread.turns ?? []).map((turn: AnyRecord) => String(turn.id)),
+        session.thread.turns ?? [],
         () => sequence === openSequenceRef.current,
       );
       resetOlderTurns(session.nextTurnsCursor);
