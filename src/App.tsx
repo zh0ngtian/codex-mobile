@@ -40,8 +40,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { AppServerClient, type RpcMessage } from "./app-server/client";
-import { HttpOperationPendingError, RemoteGatewayError, transportUuid, type HttpSyncState } from "./backends/http-transport";
+import { AppServerClient, type AppServerRequestOptions, type RpcMessage } from "./app-server/client";
+import { HttpOperationPendingError, HttpRpcTransport, RemoteGatewayError, transportUuid, type HttpSyncState } from "./backends/http-transport";
 import {
   buildEditedHistoryInput,
   createHistoricalMessageEditTarget,
@@ -1969,26 +1969,31 @@ function BackendWorkspace({
                   if (!disposed && client === clientRef.current && !client.signal?.aborted) setRefreshing(false);
                 }),
                 waitForSettings,
-                loadSettings: (options) => Promise.all([
-                  client.request<{ data: AnyRecord[] }>("model/list", {
-                    limit: 100,
-                    includeHidden: false,
-                  }, options),
-                  client.request<{ data: Array<{ id: string; allowed?: boolean }> }>(
-                    "permissionProfile/list",
-                    {
+                loadSettings: (bootstrapOptions) => {
+                  const waiting = pendingNewChatSendRef.current;
+                  const options: AppServerRequestOptions = waiting?.client === client && waiting.isCurrent()
+                    ? { ...bootstrapOptions, priority: "foreground" } : bootstrapOptions;
+                  return Promise.all([
+                    client.request<{ data: AnyRecord[] }>("model/list", {
                       limit: 100,
-                      cwd: null,
-                    },
-                    options,
-                  ),
-                  client
-                    .request<{ config: AnyRecord }>("config/read", {
-                      cwd: null,
-                      includeLayers: false,
-                    }, options)
-                    .catch(() => ({ config: {} })),
-                ]),
+                      includeHidden: false,
+                    }, options),
+                    client.request<{ data: Array<{ id: string; allowed?: boolean }> }>(
+                      "permissionProfile/list",
+                      {
+                        limit: 100,
+                        cwd: null,
+                      },
+                      options,
+                    ),
+                    client
+                      .request<{ config: AnyRecord }>("config/read", {
+                        cwd: null,
+                        includeLayers: false,
+                      }, options)
+                      .catch(() => ({ config: {} })),
+                  ]);
+                },
                 loadRateLimits: async (options) => {
                   const result = await client.request<AnyRecord>(
                     "account/rateLimits/read",
@@ -3250,7 +3255,6 @@ function BackendWorkspace({
         quotesRef.current.length === pendingQuotes.length &&
         quotesRef.current.every((quote, index) => quote === pendingQuotes[index]);
       setNotice(notice);
-      releaseWorkspaceSettingsRef.current?.();
       return new Promise<boolean>((resolve, reject) => {
         const clear = () => {
           clearTimeout(timer);
@@ -3270,6 +3274,12 @@ function BackendWorkspace({
           clear();
           void sendCurrent(throwOnFailure).then(resolve, reject);
         } };
+        const manager = connectionManagerRef.current;
+        if (manager?.client(backend.id) === client) {
+          const socket = manager.socket(backend.id);
+          if (socket instanceof HttpRpcTransport) socket.prioritizeWorkspaceSettings();
+        }
+        releaseWorkspaceSettingsRef.current?.();
       });
     }
     if (sidechats.get(threadId)) {

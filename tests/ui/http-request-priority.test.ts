@@ -36,8 +36,14 @@ function harness() {
       });
     });
   }) as typeof fetch;
-  const create = (id: string, origin = "http://priority.test") => {
-    const transport = new HttpRpcTransport({ id, baseUrl: origin, token: "test" }, { fetch: fetcher });
+  const create = (id: string, origin = "http://priority.test", gatewayMode: "local" | "remote" = "local") => {
+    const transport = new HttpRpcTransport({
+      id, baseUrl: origin, token: "test", gatewayMode,
+      ...(gatewayMode === "remote" ? { remoteTarget: {
+        mode: "remote", gatewayId: "test", account: { accountId: "a", accountUserId: "u" },
+        target: { environmentId: id, installationId: id },
+      } } : {}),
+    }, { fetch: fetcher });
     transports.push(transport);
     return { transport, client: new AppServerClient(transport) };
   };
@@ -47,6 +53,40 @@ function harness() {
 }
 
 describe("HTTP前台会话优先于后台刷新", () => {
+  it("远程发送优先派发目标设备已排队的设置，旧设备的前台列表仍可在途", async () => {
+    const { calls, create, request } = harness();
+    const origin = "http://remote-settings-priority.test";
+    const previous = create("previous", origin, "remote");
+    const target = create("target", origin, "remote");
+    await vi.advanceTimersByTimeAsync(0);
+    const list = request(previous.client, "mobile/sidebar/projectless");
+    const options = { priority: "background-visible" } as const;
+    const otherSettings = request(previous.client, "config/read", options);
+    const quota = request(target.client, "account/rateLimits/read", { priority: "background" });
+    const methods = ["model/list", "permissionProfile/list", "config/read"];
+    const settings = Promise.all(methods.map(method => request(target.client, method, options)));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.map(call => call.method)).toEqual(["mobile/sidebar/projectless"]);
+
+      target.transport.prioritizeWorkspaceSettings();
+      target.transport.prioritizeWorkspaceSettings();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.map(call => call.method)).toEqual(["mobile/sidebar/projectless", ...methods]);
+      calls.slice(1).forEach(call => call.finish());
+      await expect(settings).resolves.toEqual(methods.map(method => ({ method })));
+      expect(calls).toHaveLength(4);
+      calls[0].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.slice(4).map(call => call.method)).toEqual(["config/read", "account/rateLimits/read"]);
+      calls.slice(4).forEach(call => call.finish());
+      await Promise.all([list, otherSettings, quota]);
+    } finally {
+      previous.transport.close();
+      target.transport.close();
+    }
+  });
+
   it("展开项目补页先于普通后台队列，但仍共享两个名额并让出前台", async () => {
     const { calls, create, request } = harness();
     const { client } = create("visible-background", "http://visible-background.test");

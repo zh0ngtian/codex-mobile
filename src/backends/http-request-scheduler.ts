@@ -2,7 +2,8 @@ export type HttpRequestPriority = "foreground" | "background" | "background-visi
 
 interface QueuedRequest {
   priority: HttpRequestPriority;
-  start(): void;
+  promotionKey?: symbol;
+  start(priority?: HttpRequestPriority): void;
 }
 interface OriginRequests {
   foreground: number;
@@ -15,7 +16,18 @@ export class HttpRequestScheduler {
   private readonly origins = new Map<string, OriginRequests>();
   constructor(private readonly backgroundLimit = 4) {}
 
-  run<T>(origin: string, priority: HttpRequestPriority, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+  promote(origin: string, promotionKey: symbol) {
+    const state = this.origins.get(origin);
+    if (!state) return;
+    for (const request of state.queued.filter(request => request.promotionKey === promotionKey)) {
+      const index = state.queued.indexOf(request);
+      if (index < 0) continue;
+      state.queued.splice(index, 1);
+      request.start("foreground");
+    }
+  }
+
+  run<T>(origin: string, priority: HttpRequestPriority, signal: AbortSignal | undefined, operation: () => Promise<T>, promotionKey?: symbol): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     let state = this.origins.get(origin);
     if (!state) {
@@ -23,7 +35,6 @@ export class HttpRequestScheduler {
       this.origins.set(origin, state);
     }
     const current = state;
-    const channel = priority === "foreground" ? "foreground" : "background";
     const idle = () => {
       if (!current.foreground && !current.background && !current.queued.length) this.origins.delete(origin);
     };
@@ -34,7 +45,9 @@ export class HttpRequestScheduler {
     return new Promise<T>((resolve, reject) => {
       const queued: QueuedRequest = {
         priority,
-        start: () => {
+        promotionKey,
+        start: (effectivePriority = priority) => {
+          const channel = effectivePriority === "foreground" ? "foreground" : "background";
           signal?.removeEventListener("abort", cancel);
           current[channel]++;
           void (async () => {
