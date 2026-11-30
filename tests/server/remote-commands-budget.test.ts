@@ -82,18 +82,22 @@ async function cancelledAfterDone(f: Awaited<ReturnType<typeof fixture>>, adapte
   return { id, error };
 }
 
-it('取消后四个实际wrapper仍活且空ACK，跨adapter的第五条零物理发送；迟到真实结束只释放许可', async () => {
+it('32个命令取消后包装进程仍活，第33个命令未发送，收到实际结束才释放名额', async () => {
   const f = await fixture(); const other = await f.adapter(); f.ignore(); const listenerCount = f.session.listenerCount('notification'); const cancelled = [];
-  for (let index = 0; index < 4; index++) cancelled.push(await cancelledAfterDone(f, index % 2 ? other : f.commands));
-  expect(f.children.size).toBe(4); const before = f.execs();
-  await expect(other.execute({ argv: ['python3', '-c', 'print(1)'], cwd: f.directory, timeoutMs: 150 })).rejects.toMatchObject({ code: 'capacity', mayHaveBeenSent: false });
-  expect(f.execs()).toBe(before); expect(f.pending()).toBe(4); expect(f.session.listenerCount('notification')).toBe(listenerCount);
+  const small = { stdoutBytesCap: 128 * 1024, stderrBytesCap: 16 * 1024 };
+  for (let index = 0; index < 32; index++) {
+    cancelled.push(await cancelledAfterDone(f, index % 2 ? other : f.commands, small, 10000));
+  }
+  expect(f.children.size).toBe(32); const before = f.execs();
+  await expect(other.execute({ argv: ['python3', '-c', 'print(1)'], cwd: f.directory, timeoutMs: 150, ...small }))
+    .rejects.toMatchObject({ code: 'capacity', mayHaveBeenSent: false });
+  expect(f.execs()).toBe(before); expect(f.pending()).toBe(32); expect(f.session.listenerCount('notification')).toBe(listenerCount);
   expect(await f.session.call('budget/alive')).toEqual({ alive: true }); expect(f.session.ready).toBe(true);
-  f.kill(cancelled[0]!.id); await until(() => f.pending() === 3); f.normal();
-  expect((await other.execute({ argv: ['python3', '-c', 'print("available")'], cwd: f.directory })).stdout.toString()).toBe('available\n');
+  f.kill(cancelled[0]!.id); await until(() => f.pending() === 31); f.normal();
+  expect((await other.execute({ argv: ['python3', '-c', 'print("available")'], cwd: f.directory, ...small })).stdout.toString()).toBe('available\n');
   expect(cancelled.every(value => value.error.code === 'cancelled')).toBe(true);
   for (const { id } of cancelled) expect(f.terminates().filter(m => (m.params as Record<string, JsonValue>).processId === id)).toHaveLength(1);
-});
+}, 10000);
 
 it('收到完整且校验正确的输入后执行，无需等目标关闭 stdin', async () => {
   const f = await fixture();

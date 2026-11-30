@@ -30,7 +30,7 @@ const MAX_CAPTURE = 2 * 1024 * 1024;
 const DEFAULT_CAPTURE = 512 * 1024;
 const MAX_INPUT = 128 * 1024;
 const MAX_INLINE_INPUT = 12 * 1024;
-const MAX_CONCURRENT = 4;
+const MAX_CONCURRENT = 32;
 const GLOBAL_MEMORY = 64 * 1024 * 1024;
 const MAX_WAITING_READS = 16;
 let activeCommands = 0;
@@ -353,7 +353,10 @@ export class RemoteCommands {
       op.fail('timeout'); tryRelease();
     };
     let timer = setTimeout(expired, Math.max(1, Math.ceil(deadline - performance.now())));
-    signal?.addEventListener('abort', cancelled, { once: true }); if (signal?.aborted) cancelled(); this.session.on('notification', notification); this.session.on('disconnect', disconnected); this.session.on('close', closed);
+    const listenerLimit = this.session.getMaxListeners();
+    if (listenerLimit > 0) this.session.setMaxListeners(listenerLimit + 1);
+    signal?.addEventListener('abort', cancelled, { once: true }); if (signal?.aborted) cancelled();
+    this.session.on('notification', notification); this.session.on('disconnect', disconnected); this.session.on('close', closed);
     try {
       return await withRemoteOperation(() => this.assert(op), async () => {
         const command = [this.python, '-I', '-u', '-c', PYTHON, nonce, String(input.length), digest(input), String(remaining())];
@@ -442,6 +445,7 @@ export class RemoteCommands {
       throw classified;
     } finally {
       signal?.removeEventListener('abort', cancelled); this.session.off('notification', notification); this.session.off('disconnect', disconnected); this.session.off('close', closed);
+      if (listenerLimit > 0) this.session.setMaxListeners(this.session.getMaxListeners() - 1);
       abort.abort(); terminationAbort.abort(); this.operations.delete(op); output.length = 0; handshake = Buffer.alloc(0); control = Buffer.alloc(0);
       releaseRequested = true; tryRelease();
     }

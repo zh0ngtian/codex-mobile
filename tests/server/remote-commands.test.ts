@@ -127,6 +127,7 @@ async function prepared() {
   const f = await fixture(); const adapter = await RemoteCommands.create(f.session, scope()); cleanups.push(() => adapter.close()); return { ...f, adapter };
 }
 const py = (source: string, ...args: string[]) => ['python3', '-I', '-c', source, ...args];
+const smallCapture = { stdoutBytesCap: 128 * 1024, stderrBytesCap: 16 * 1024 };
 
 it('通过实际Python3包装器握手后传入argv/cwd/env null，保留字节和真实非零退出', async () => {
   const f = await prepared(); const cwd = join(f.directory, '目录 空格;$()'); await mkdir(cwd);
@@ -249,13 +250,26 @@ it('同步写入阻塞跨越期限不得成功或继续发送后续stdin', async
   await expect(f.adapter.execute({ argv: py('print(1)'), cwd: f.directory, timeoutMs: 100 })).rejects.toMatchObject({ code: 'timeout', mayHaveBeenSent: true });
 });
 
-it('全局并发预算跨适配器共享，拒绝第五个操作且清理后恢复容量', async () => {
+it('全局并发预算跨适配器共享，允许32个命令并拒绝第33个，清理后恢复容量', async () => {
   const f = await prepared(); const other = await RemoteCommands.create(f.session, scope()); cleanups.push(() => other.close());
-  const controllers = Array.from({ length: 4 }, () => new AbortController());
-  const pending = controllers.map((controller, i) => (i % 2 ? other : f.adapter).execute({ argv: py('import time; time.sleep(10)'), cwd: f.directory, signal: controller.signal }).catch(error => error));
-  await until(() => f.processes.size === 4);
-  await expect(other.execute({ argv: py('print(1)'), cwd: f.directory })).rejects.toMatchObject({ code: 'capacity', mayHaveBeenSent: false });
-  controllers.forEach(controller => controller.abort()); expect((await Promise.all(pending)).every(error => error.code === 'cancelled')).toBe(true);
+  const listenerLimit = f.session.getMaxListeners();
+  const controllers = Array.from({ length: 32 }, () => new AbortController());
+  const settled = Promise.all(controllers.map((controller, i) => (i % 2 ? other : f.adapter).execute({
+    argv: py('import time; time.sleep(10)'), cwd: f.directory, ...smallCapture, signal: controller.signal,
+  }).catch(error => error)));
+  try {
+    await until(() => f.processes.size === 32, 4000);
+    for (const event of ['notification', 'disconnect', 'close']) {
+      expect(f.session.listenerCount(event)).toBeLessThanOrEqual(f.session.getMaxListeners());
+    }
+    await expect(other.execute({ argv: py('print(1)'), cwd: f.directory, ...smallCapture }))
+      .rejects.toMatchObject({ code: 'capacity', mayHaveBeenSent: false });
+  } finally {
+    controllers.forEach(controller => controller.abort());
+    await settled;
+  }
+  expect((await settled).every(error => error.code === 'cancelled')).toBe(true);
+  expect(f.session.getMaxListeners()).toBe(listenerLimit);
   await until(() => f.processes.size === 0 && (f.session as unknown as { pending: Set<unknown> }).pending.size === 0);
   const result = await f.adapter.execute({ argv: py('print(1)'), cwd: f.directory }); expect(result.exitCode).toBe(0);
 });
@@ -281,13 +295,13 @@ it('目录和历史详情共用的只读命令等待可用容量，取消的读�
   await writeFile(join(directory, `rollout-2026-11-30T21-00-00-${threadId}.jsonl`), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
   const rollouts = remoteRollouts(f.session, f.adapter, 'fixture-gateway');
   cleanups.push(() => rollouts.close());
-  const occupied = Array.from({ length: 4 }, () => new AbortController());
+  const occupied = Array.from({ length: 32 }, () => new AbortController());
   const active = occupied.map(controller => f.adapter.execute({
-    argv: py('import time; time.sleep(10)'), cwd: f.directory, signal: controller.signal,
+    argv: py('import time; time.sleep(10)'), cwd: f.directory, ...smallCapture, signal: controller.signal,
   }).catch(error => error));
   const cancelled = new AbortController();
   try {
-    await until(() => f.processes.size === 4);
+    await until(() => f.processes.size === 32, 4000);
     const execCount = () => f.frames.filter(frame => frame.method === 'command/exec').length;
     const before = execCount();
     const readHistory = rollouts.commentary(threadId, ['turn']).catch(error => error);
