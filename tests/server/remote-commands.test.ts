@@ -9,6 +9,7 @@ import { RemoteStream } from '../../server/remote/relay.js';
 import { RemoteRpcSession } from '../../server/remote/rpc-session.js';
 import type { JsonValue, RpcMessage } from '../../server/remote/envelope.js';
 import { RemoteCommands, decodeRemoteCommandText, type RemoteCommandScope } from '../../server/remote/commands.js';
+import { remoteRollouts } from '../../server/rollout-source.js';
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.reverse()) await cleanup(); cleanups.length = 0; });
@@ -265,6 +266,50 @@ it('全局输出内存预留独立于并发条数，不容许多个最大捕获�
   await until(() => f.processes.size === 2);
   await expect(f.adapter.execute({ argv: py('print(1)'), cwd: f.directory, stdoutBytesCap: 2 * 1024 * 1024, stderrBytesCap: 2 * 1024 * 1024 })).rejects.toMatchObject({ code: 'capacity', mayHaveBeenSent: false });
   controllers.forEach(controller => controller.abort()); await Promise.all(pending);
+});
+
+it('目录和历史详情共用的只读命令等待可用容量，取消的读取从未派发', async () => {
+  const f = await prepared();
+  const threadId = '01a1260e-bb6b-79c3-abdb-cfdf41878cfc';
+  const directory = join(f.directory, 'archived_sessions');
+  await mkdir(directory);
+  const rows = [
+    { type: 'session_meta', payload: { id: threadId } },
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'commentary', id: 'progress', content: [{ type: 'output_text', text: '历史执行过程' }] } },
+  ];
+  await writeFile(join(directory, `rollout-2026-11-30T21-00-00-${threadId}.jsonl`), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const rollouts = remoteRollouts(f.session, f.adapter, 'fixture-gateway');
+  cleanups.push(() => rollouts.close());
+  const occupied = Array.from({ length: 4 }, () => new AbortController());
+  const active = occupied.map(controller => f.adapter.execute({
+    argv: py('import time; time.sleep(10)'), cwd: f.directory, signal: controller.signal,
+  }).catch(error => error));
+  const cancelled = new AbortController();
+  try {
+    await until(() => f.processes.size === 4);
+    const execCount = () => f.frames.filter(frame => frame.method === 'command/exec').length;
+    const before = execCount();
+    const readHistory = rollouts.commentary(threadId, ['turn']).catch(error => error);
+    const readDirectory = f.adapter.execute({
+      argv: py('print("projects")'), cwd: f.directory, signal: cancelled.signal,
+    }, 'inline-read-only').catch(error => error);
+    cancelled.abort();
+    expect(await readDirectory).toMatchObject({ code: 'cancelled', mayHaveBeenSent: false });
+    await expect(f.adapter.execute({
+      argv: py('print("projects")'), cwd: f.directory, timeoutMs: 30,
+    }, 'inline-read-only')).rejects.toMatchObject({ code: 'timeout', mayHaveBeenSent: false });
+    expect(execCount()).toBe(before);
+    occupied[0]!.abort();
+    const history = await readHistory;
+    expect(history instanceof Map && history.get('turn')).toMatchObject({
+      items: [{ id: 'progress', text: '历史执行过程' }],
+    });
+    expect(execCount()).toBe(before + 2);
+  } finally {
+    occupied.forEach(controller => controller.abort());
+    await Promise.all(active);
+  }
 });
 
 it.each([

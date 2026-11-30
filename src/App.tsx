@@ -506,6 +506,13 @@ function BackendWorkspace({
   const clientRef = useRef<AppServerClient | null>(null);
   const projectlessLoadRef = useRef<{ client: AppServerClient; pending: boolean } | null>(null);
   const readyClientRef = useRef<AppServerClient | null>(null);
+  const [newChatSettingsClient, setNewChatSettingsClient] = useState<AppServerClient | null>(null);
+  const pendingNewChatSendRef = useRef<{
+    client: AppServerClient;
+    isCurrent: () => boolean;
+    finish: (reason?: string) => void;
+    send: (sendCurrent: typeof sendMessage) => void;
+  } | null>(null);
   const workspaceWriteReconnectsRef = useRef(0);
   const pinnedClientRef = useRef<AppServerClient | null>(null);
   const pinnedRevisionRef = useRef(0);
@@ -1402,6 +1409,7 @@ function BackendWorkspace({
         if (status === "connecting" || status === "offline") {
           retryWorkspaceBootstrap = undefined;
           releaseWorkspaceSettingsRef.current?.();
+          pendingNewChatSendRef.current?.finish(t("设备尚未连接，请稍后重试"));
           invalidateUploadUsage();
           projectlessLoadRef.current = null;
           setLoadingProjectCwd((current) => current === PROJECTLESS_GROUP_ID ? "" : current);
@@ -2169,6 +2177,7 @@ function BackendWorkspace({
             }
             if (!disposed && manager.client(backend.id) === source) {
               readyClientRef.current = client;
+              if (backend.gatewayMode === "remote") setNewChatSettingsClient(client);
             }
           }
           } catch (reason) {
@@ -2222,6 +2231,7 @@ function BackendWorkspace({
     return () => {
       disposed = true;
       releaseWorkspaceSettingsRef.current?.();
+      pendingNewChatSendRef.current?.finish();
       uploadUsageGenerationRef.current++;
       unbindConnectionRecovery();
       manager.close();
@@ -2459,6 +2469,7 @@ function BackendWorkspace({
   function resetDraftContext() {
     checkpointThreadSettingsRef.current = null;
     draftContextGenerationRef.current += 1;
+    pendingNewChatSendRef.current?.finish();
     savedDraftRef.current = undefined;
     restoredDraftSettingsRef.current = null;
     draftSavingRef.current = false;
@@ -3198,6 +3209,9 @@ function BackendWorkspace({
   }
 
   async function sendMessage(throwOnFailure = false) {
+    const waiting = pendingNewChatSendRef.current;
+    if (waiting?.isCurrent()) return false;
+    waiting?.finish();
     if (draftSavingRef.current || (active?.id && activeThreadAccessMode !== "interactive")) return false;
     const text = currentDraftRef.current.text.trim();
     const pendingQuotes = [...quotesRef.current];
@@ -3222,11 +3236,41 @@ function BackendWorkspace({
     }
     const draftContext = draftContextGenerationRef.current;
     const threadId = String(activeRef.current?.id ?? "");
-    if (!threadId && backend.gatewayMode === "remote" && readyClientRef.current !== clientRef.current) {
-      const message = t("正在加载新会话设置，请稍后发送");
-      if (throwOnFailure) throw new Error(message);
-      showNotice(message);
-      return false;
+    if (!threadId && backend.gatewayMode === "remote" &&
+        (readyClientRef.current !== clientRef.current || newChatSettingsClient !== clientRef.current)) {
+      const client = clientRef.current;
+      const originalDraft = currentDraftRef.current;
+      const cwd = activeRef.current?.cwd;
+      const notice = t("正在准备新会话，设置加载后将发送");
+      const isCurrent = () => clientRef.current === client && !client.signal?.aborted &&
+        conversationVisibleRef.current && draftContextGenerationRef.current === draftContext &&
+        !activeRef.current?.id && activeRef.current?.cwd === cwd &&
+        currentDraftRef.current.text === originalDraft.text && currentDraftRef.current.images === originalDraft.images &&
+        currentDraftRef.current.files === originalDraft.files && draftInputRevisionRef.current === inputRevision &&
+        quotesRef.current.length === pendingQuotes.length &&
+        quotesRef.current.every((quote, index) => quote === pendingQuotes[index]);
+      setNotice(notice);
+      releaseWorkspaceSettingsRef.current?.();
+      return new Promise<boolean>((resolve, reject) => {
+        const clear = () => {
+          clearTimeout(timer);
+          pendingNewChatSendRef.current = null;
+          setNotice(current => current === notice ? "" : current);
+        };
+        const finish = (reason?: string) => {
+          clear();
+          if (reason && throwOnFailure) reject(new Error(reason));
+          else {
+            if (reason) setError(reason);
+            resolve(false);
+          }
+        };
+        const timer = setTimeout(() => finish(t("新会话设置加载超时，请重试")), 60_000);
+        pendingNewChatSendRef.current = { client, isCurrent, finish, send: sendCurrent => {
+          clear();
+          void sendCurrent(throwOnFailure).then(resolve, reject);
+        } };
+      });
     }
     if (sidechats.get(threadId)) {
       if (sendingDraftContextsRef.current.has(draftContext)) return false;
@@ -3421,6 +3465,16 @@ function BackendWorkspace({
       sendingDraftContextsRef.current.delete(draftContext);
     });
   }
+
+  useEffect(() => {
+    const waiting = pendingNewChatSendRef.current;
+    if (!waiting) return;
+    if (!waiting.isCurrent()) {
+      waiting.finish();
+    } else if (newChatSettingsClient === waiting.client && readyClientRef.current === waiting.client) {
+      waiting.send(sendMessage);
+    }
+  });
 
   function beginHistoricalMessageEdit(target: HistoricalMessageEditTarget) {
     const thread = activeRef.current;
@@ -4485,6 +4539,7 @@ function BackendWorkspace({
     };
     activeRef.current = nextActive;
     setActive(nextActive);
+    releaseWorkspaceSettingsRef.current?.();
   };
 
   const chooseNewChatProject = (cwd: string) => {

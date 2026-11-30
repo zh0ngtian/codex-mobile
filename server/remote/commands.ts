@@ -32,8 +32,10 @@ const MAX_INPUT = 128 * 1024;
 const MAX_INLINE_INPUT = 12 * 1024;
 const MAX_CONCURRENT = 4;
 const GLOBAL_MEMORY = 64 * 1024 * 1024;
+const MAX_WAITING_READS = 16;
 let activeCommands = 0;
 let reservedMemory = 0;
+const waitingForCapacity = new Set<() => void>();
 const bindings = new WeakMap<RemoteRpcSession, string>();
 const digest = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 function object(value: unknown): value is Record<string, unknown> {
@@ -172,6 +174,7 @@ export class RemoteCommands {
   private closing?: Promise<void>;
   private readonly operations = new Set<Operation>();
   private readonly flights = new Set<Promise<unknown>>();
+  private readonly closeSignal = new AbortController();
   private readonly prefix = `codex-mobile-command:${randomUUID()}:`;
   private constructor(private readonly session: RemoteRpcSession, readonly scope: RemoteCommandScope, readonly metadata: Readonly<RemoteCommandMetadata>) {}
   static async create(session: RemoteRpcSession, value: RemoteCommandScope, signal?: AbortSignal): Promise<RemoteCommands> {
@@ -248,6 +251,25 @@ export class RemoteCommands {
     const flight = this.perform(payload, cwd, env, timeout, stdoutCap, stderrCap, signal, probe, deadline, inline);
     this.flights.add(flight); void flight.then(() => this.flights.delete(flight), () => this.flights.delete(flight)); return flight;
   }
+  private waitForCapacity(deadline: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const finish = (code?: RemoteCommandFailure) => {
+        waitingForCapacity.delete(wake);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        this.closeSignal.signal.removeEventListener('abort', close);
+        if (code) reject(new RemoteCommandError(code, false));
+        else resolve();
+      };
+      const wake = () => finish();
+      const cancel = () => finish('cancelled');
+      const close = () => finish('closed');
+      const timer = setTimeout(() => finish('timeout'), Math.max(1, Math.ceil(deadline - performance.now())));
+      waitingForCapacity.add(wake);
+      signal?.addEventListener('abort', cancel, { once: true });
+      this.closeSignal.signal.addEventListener('abort', close, { once: true });
+    });
+  }
   private async perform(payload: Record<string, JsonValue>, cwd: string, env: Record<string, string | null> | undefined, timeout: number, stdoutCap: number, stderrCap: number, signal: AbortSignal | undefined, probe: boolean, deadline: number, inline: boolean): Promise<Record<string, unknown>> {
     if (performance.now() >= deadline) throw new RemoteCommandError('timeout', false);
     if (this.closed || !this.session.ready) throw new RemoteCommandError('closed', false);
@@ -257,7 +279,14 @@ export class RemoteCommands {
     const wireCap = Math.ceil((stdoutCap + stderrCap) / 3) * 4 + 65536;
     // 包括累计块、合并Buffer、UTF8文本、JSON/base64及解码结果的保守峰值与输入。
     const reservation = wireCap * 5 + input.length * 4 + 65536;
-    if (activeCommands >= MAX_CONCURRENT || reservedMemory + reservation > GLOBAL_MEMORY) throw new RemoteCommandError('capacity', false);
+    while (activeCommands >= MAX_CONCURRENT || reservedMemory + reservation > GLOBAL_MEMORY) {
+      if (payload.mode !== 'read' || waitingForCapacity.size >= MAX_WAITING_READS) throw new RemoteCommandError('capacity', false);
+      await this.waitForCapacity(deadline, signal);
+      if (performance.now() >= deadline) throw new RemoteCommandError('timeout', false);
+      if (this.closed || !this.session.ready) throw new RemoteCommandError('closed', false);
+      if (signal?.aborted) throw new RemoteCommandError('cancelled', false);
+      assertRemoteOperation();
+    }
     activeCommands++; reservedMemory += reservation;
     const nonce = randomUUID(); const processId = this.prefix + randomUUID(); const abort = new AbortController(); const terminationAbort = new AbortController(); const executionAbort = new AbortController();
     let rejectFailure!: (error: RemoteCommandError) => void;
@@ -269,6 +298,7 @@ export class RemoteCommands {
     const tryRelease = () => {
       if (released || !releaseRequested || (op.sent && !executionEnded && performance.now() < deadline)) return;
       released = true; clearTimeout(timer); executionAbort.abort(); activeCommands--; reservedMemory -= reservation;
+      for (const wake of waitingForCapacity) wake();
     };
     this.operations.add(op);
     const remaining = () => { this.assert(op); assertRemoteOperation(); return Math.max(1, Math.floor(op.deadline - performance.now())); };
@@ -418,7 +448,8 @@ export class RemoteCommands {
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    this.closed = true; for (const op of this.operations) op.fail('closed');
+    this.closed = true; this.closeSignal.abort();
+    for (const op of this.operations) op.fail('closed');
     this.closing = Promise.allSettled([...this.flights]).then(() => undefined); return this.closing;
   }
 }

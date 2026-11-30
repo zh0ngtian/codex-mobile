@@ -64,7 +64,7 @@ it.each(['local', 'remote'] as const)('%s手动刷新复用连接并等待本轮
 const composerSetupMethods = ['model/list', 'permissionProfile/list', 'config/read', 'account/rateLimits/read'];
 const composerSetupReads = () => boundary.reads.filter(read => composerSetupMethods.includes(read.method));
 
-it('Remote 冷启动只看侧栏时不读取输入设置，进入新会话才读取', async () => {
+it('Remote 新会话保留首次发送，设置完成后只用目标设置提交一次', async () => {
   await setup('remote');
   expect(composerSetupReads()).toHaveLength(0);
 
@@ -76,17 +76,36 @@ it('Remote 冷启动只看侧栏时不读取输入设置，进入新会话才读
     const input = screen.getByRole('textbox', { name: '向 Codex 提问' });
     fireEvent.change(input, { target: { value: '保留草稿' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await screen.findByText('正在加载新会话设置，请稍后发送');
+    await screen.findByText(/正在.*新会话/);
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
     expect(input).toHaveValue('保留草稿');
     expect(boundary.reads.some(read => read.method === 'thread/start')).toBe(false);
   } finally {
     await act(async () => releaseSettings());
   }
-  fireEvent.click(screen.getByRole('button', { name: '发送' }));
-  await waitFor(() => expect(boundary.reads.find(read => read.method === 'thread/start')?.params).toMatchObject({
-    model: 'test',
-    permissions: ':workspace',
-  }));
+  await waitFor(() => expect(boundary.reads.filter(read => read.method === 'thread/start').map(read => read.params)).toEqual([
+    expect.objectContaining({ model: 'test', permissions: ':workspace' }),
+  ]));
+  await waitFor(() => expect(boundary.reads.filter(read => read.method === 'turn/start')).toHaveLength(1));
+});
+
+it('等待目标设置时修改正文，不会提交先前点击的内容', async () => {
+  await setup('remote');
+  let releaseSettings!: () => void;
+  boundary.settingsBarrier = new Promise(resolve => { releaseSettings = resolve; });
+  try {
+    fireEvent.click(screen.getByRole('button', { name: '聊天' }));
+    const input = screen.getByRole('textbox', { name: '向 Codex 提问' });
+    fireEvent.change(input, { target: { value: '原消息' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByText(/正在.*新会话/);
+    fireEvent.change(input, { target: { value: '新消息' } });
+    await waitFor(() => expect(screen.queryByText(/正在.*新会话/)).toBeNull());
+  } finally {
+    await act(async () => releaseSettings());
+  }
+  expect(boundary.reads.filter(read => ['thread/start', 'turn/start'].includes(read.method))).toHaveLength(0);
+  expect(screen.getByRole('textbox', { name: '向 Codex 提问' })).toHaveValue('新消息');
 });
 
 it('冷启动摘要超时保留已连接工作区与成功项目，手动刷新可重试', async () => {
