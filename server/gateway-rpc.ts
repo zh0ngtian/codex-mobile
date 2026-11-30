@@ -1,7 +1,7 @@
 import { snapshotRead } from './remote-read-snapshots.js';
 import { performance } from 'node:perf_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { TargetResolutionError, TargetResolver } from './targets.js';
+import { TargetResolutionError, TargetResolver, type RemoteTargetReference } from './targets.js';
 import { OperationScheduler } from './operation-scheduler.js';
 import { OperationQueueError, type OperationContext } from './operation-queue.js';
 import { RemoteSendError } from './remote/relay.js';
@@ -110,7 +110,7 @@ export class GatewayRpc {
     } while (performance.now() < call.deadline);
     reject(503, '请求已受理，请查询原 UUID');
   }
-  async handle(request: IncomingMessage, response: ServerResponse, url: URL, reference?: unknown): Promise<void> {
+  async handle(request: IncomingMessage, response: ServerResponse, url: URL, reference?: RemoteTargetReference): Promise<void> {
     const controller = new AbortController(); const call = { deadline: performance.now() + 60000, signal: controller.signal };
     const abort = () => controller.abort(); const closed = () => { if (!response.writableFinished) abort(); };
     request.once('aborted', abort); response.once('close', closed);
@@ -120,7 +120,12 @@ export class GatewayRpc {
     try {
       const sessionId = url.searchParams.get('sessionId') ?? '';
       if (!UUID.test(sessionId) || [HOSTED_SESSION_ID, SIDECHAT].includes(sessionId)) reject(400, 'Session ID 无效或保留');
-      const context = await this.resolver.operationContext(reference, controller.signal);
+      const rpcPost = url.pathname === '/api/rpc' && request.method === 'POST';
+      const directEnvelope = reference && rpcPost && this.scheduler.directRequests ? await readRpcEnvelope(request) : undefined;
+      const remoteAuthorization = reference && directEnvelope && !['initialize', 'initialized'].includes(directEnvelope.message.method ?? '') &&
+        (isReadOnlyRpc(directEnvelope.message) || !this.scheduler.hasLegacyOperation(directEnvelope.requestId))
+        ? await this.resolver.authorizeRemoteRpc(reference, call.signal) : undefined;
+      const context = remoteAuthorization?.context ?? await this.resolver.operationContext(reference, call.signal);
       let value: unknown; let status = 200;
       if (url.pathname === '/api/read-snapshot' && request.method === 'POST') {
         const envelope = await readRpcEnvelope(request);
@@ -140,10 +145,10 @@ export class GatewayRpc {
           if (!value) reject(404, '快照尚未建立');
         }
         fence();
-      } else if (url.pathname === '/api/rpc' && request.method === 'POST') {
-        const envelope = await readRpcEnvelope(request);
+      } else if (rpcPost) {
+        const envelope = directEnvelope ?? await readRpcEnvelope(request);
         readOnly = isReadOnlyRpc(envelope.message) || ['initialize', 'initialized'].includes(envelope.message.method ?? '');
-        const result = await this.dispatch(context, sessionId, envelope, call); status = result.status; value = result.body;
+        const result = await this.dispatch(context, sessionId, envelope, { ...call, remoteAuthorization }); status = result.status; value = result.body;
       } else if (url.pathname === '/api/events' && request.method === 'GET') {
         const previousEpoch = context.mode === 'remote' ? url.searchParams.get('epoch') ?? undefined : undefined;
         if (previousEpoch !== undefined && !UUID.test(previousEpoch)) reject(400, '事件会话代际无效');
@@ -162,7 +167,7 @@ export class GatewayRpc {
           await sessions.handle(request, response, url); return;
         }
       } else reject(405, '不支持的请求方法');
-      const fence = await this.resolver.authorizeOperation(context, 'read', controller.signal);
+      const fence = remoteAuthorization?.assertCurrent ?? await this.resolver.authorizeOperation(context, 'read', call.signal);
       const body = JSON.stringify(value); fence(); controller.signal.throwIfAborted();
       response.statusCode = status; response.end(body);
     } catch (error) {

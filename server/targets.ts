@@ -33,6 +33,22 @@ export interface RemoteTargetDescriptor extends BaseDescriptor {
   readonly mode: 'remote'; readonly account: Readonly<TargetAccount>; readonly target: Readonly<RemoteTargetIdentity>;
   readonly generation: string; readonly online: boolean;
 }
+type RemoteOperationContext = Extract<OperationContext, { mode: 'remote' }>;
+interface ExecutionAuthorization {
+  assertCurrent: OperationAuthorizationFence;
+  assertLive: OperationAuthorizationFence;
+}
+export interface RemoteRpcAuthorization {
+  readonly context: Readonly<RemoteOperationContext>;
+  readonly target: ResolvedRemoteTarget;
+  assertCurrent(): void;
+  forExecution(resolver: TargetResolver, context: OperationContext, target?: ResolvedRemoteTarget): ExecutionAuthorization;
+}
+
+function remoteOperationContext(descriptor: RemoteTargetDescriptor, managed: RemoteOperationContext['managed']): Readonly<RemoteOperationContext> {
+  return Object.freeze({ mode: 'remote', gatewayId: descriptor.gatewayId, businessKey: descriptor.businessKey,
+    authorizationKey: descriptor.authorizationKey, managed, target: descriptor.target, generation: descriptor.generation });
+}
 function hash(parts: unknown[]): string { return createHash('sha256').update(JSON.stringify(parts)).digest('hex'); }
 function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -199,20 +215,41 @@ export class TargetResolver {
     if (descriptor.mode === 'local') return Object.freeze({ mode: 'local', gatewayId: descriptor.gatewayId,
       localHostId: descriptor.localHostId, businessKey: descriptor.businessKey, authorizationKey: descriptor.authorizationKey });
     const scope = await (handle as ResolvedRemoteTarget).remoteScope(signal);
-    return Object.freeze({ mode: 'remote', gatewayId: descriptor.gatewayId, businessKey: descriptor.businessKey,
-      authorizationKey: descriptor.authorizationKey, managed: scope.managed, target: scope.target, generation: descriptor.generation });
+    return remoteOperationContext(descriptor, scope.managed);
+  }
+  async authorizeRemoteRpc(reference: RemoteTargetReference, signal: AbortSignal): Promise<RemoteRpcAuthorization> {
+    const { target, binding, runtime } = await this.resolveRemote(reference, signal);
+    const context = remoteOperationContext(target.descriptor, binding.managed);
+    const execution = Object.freeze({
+      assertCurrent: () => { signal.throwIfAborted(); binding.assertCurrent(reference.target, true); },
+      assertLive: () => { signal.throwIfAborted(); binding.assertLive(reference.target, true); },
+    });
+    return Object.freeze({
+      context, target,
+      assertCurrent: () => { signal.throwIfAborted(); binding.assertCurrent(reference.target); },
+      forExecution: (resolver: TargetResolver, actual: OperationContext, sessionTarget?: ResolvedRemoteTarget) => {
+        if (resolver !== this || actual.mode !== 'remote' || actual.gatewayId !== context.gatewayId ||
+          actual.generation !== context.generation || actual.authorizationKey !== context.authorizationKey ||
+          actual.businessKey !== context.businessKey || !sameRemoteManaged(actual.managed, context.managed) ||
+          !sameRemoteTarget(actual.target, context.target)) throw new TargetResolutionError('identity-changed');
+        (sessionTarget ?? target).assertBinding(runtime, binding, reference, true);
+        return execution;
+      },
+    });
   }
   /** queue动作含离线结果落盘；只有claim和单独执行入口要求真实在线。 */
   async authorizeOperation(context: OperationContext, action: 'submit' | 'read' | 'edit' | 'cancel' | 'claim' | 'transition', signal?: AbortSignal): Promise<OperationAuthorizationFence> {
     return (await this.operationAuthorization(context, action === 'claim', signal)).assertCurrent;
   }
   /** 后续可信scheduler在最后await后交付正文用assertCurrent；传输组合只能使用无FS assertLive。 */
-  authorizeOperationExecution(context: OperationContext, signal?: AbortSignal, target?: ResolvedRemoteTarget) {
+  async authorizeOperationExecution(context: OperationContext, signal?: AbortSignal, target?: ResolvedRemoteTarget, request?: RemoteRpcAuthorization) {
+    if (request) {
+      signal?.throwIfAborted();
+      return request.forExecution(this, context, target);
+    }
     return this.operationAuthorization(context, true, signal, target);
   }
-  private async operationAuthorization(context: OperationContext, execute: boolean, signal?: AbortSignal, target?: ResolvedRemoteTarget): Promise<{
-    assertCurrent: OperationAuthorizationFence; assertLive: OperationAuthorizationFence;
-  }> {
+  private async operationAuthorization(context: OperationContext, execute: boolean, signal?: AbortSignal, target?: ResolvedRemoteTarget): Promise<ExecutionAuthorization> {
     if (context.mode === 'local') {
       object(context, ['mode', 'gatewayId', 'localHostId', 'businessKey', 'authorizationKey']);
       if (context.gatewayId !== this.identity.gatewayId || context.localHostId !== this.local.localHostId ||
@@ -251,6 +288,9 @@ export class TargetResolver {
   async resolve(value?: unknown, signal?: AbortSignal): Promise<ResolvedLocalTarget | ResolvedRemoteTarget> {
     const reference = parseTargetReference(value);
     if (!reference) return new ResolvedLocalTarget(this.local);
+    return (await this.resolveRemote(reference, signal)).target;
+  }
+  private async resolveRemote(reference: RemoteTargetReference, signal?: AbortSignal) {
     if (reference.gatewayId !== this.identity.gatewayId) throw new TargetResolutionError('gateway-mismatch');
     const runtime = this.#runtime;
     if (!runtime) throw new TargetResolutionError('not-configured');
@@ -263,7 +303,7 @@ export class TargetResolver {
       const authorizationKey = authorization(this.identity.gatewayId, binding, reference.target);
       const descriptor = Object.freeze({ mode: 'remote' as const, gatewayId: this.identity.gatewayId, businessKey, authorizationKey,
         transportNamespace: hash(['transport-v1', 'remote', authorizationKey]), account: reference.account, target: reference.target, generation: binding.generation, online });
-      return new ResolvedRemoteTarget(descriptor, runtime, reference);
+      return { target: new ResolvedRemoteTarget(descriptor, runtime, reference), binding, runtime };
     } catch (error) { return failure(error); }
   }
 }

@@ -1,7 +1,7 @@
 import { SidechatHistory } from './sidechat-history.js';
 import { sidechatReplayItems, type SidechatReplayOptions } from './sidechat-replay.js';
 import { performance } from 'node:perf_hooks';
-import { ResolvedRemoteTarget, TargetResolver } from './targets.js';
+import { ResolvedRemoteTarget, TargetResolver, type RemoteRpcAuthorization } from './targets.js';
 import { sameRemoteManaged } from './remote/runtime-state.js';
 import type { OperationContext } from './operation-queue.js';
 import type { GatewayAttachments } from './gateway-attachments.js';
@@ -49,7 +49,7 @@ export interface HttpSessionRemoteOptions {
   sidechatReplay: Required<Pick<SidechatReplayOptions, 'files' | 'resolveReference'>>;
   isAvailable?: () => boolean;
 }
-export interface SessionCallOptions { deadline: number; signal?: AbortSignal }
+export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRpcAuthorization }
 /** 仅可信scheduler传入；attemptId沿用本次ledger claim token，不能由HTTP参数构造。 */
 export interface SessionDispatchAttempt { sessionId: string; requestId: string; attemptId: string }
 export type SessionDispatchResult = Readonly<
@@ -64,7 +64,7 @@ function assertCall(call: SessionCallOptions) {
 
 async function authorizeSession(remote: HttpSessionRemoteOptions, call: SessionCallOptions) {
   assertRemoteOperation(); assertCall(call);
-  const fence = await remote.resolver.authorizeOperationExecution(remote.context, call.signal, remote.target);
+  const fence = await remote.resolver.authorizeOperationExecution(remote.context, call.signal, remote.target, call.remoteAuthorization);
   fence.assertCurrent(); assertCall(call);
   return fence;
 }

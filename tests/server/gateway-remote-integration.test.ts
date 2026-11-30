@@ -15,6 +15,31 @@ import { createGateway } from '../../server/gateway.js';
 import * as projectReader from '../../server/codex-projects.js';
 import { gatewayRemote } from './fixtures/gateway-remote.js';
 
+it('每条远程设置读取在已连接会话上只获取一次完整授权证明', async () => {
+  const f = await gatewayRemote(message => ({ method: message.method }));
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver, accessToken: 'test-token' });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ token: 'test-token', mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
+  try {
+    const initialize = await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name: 'settings-test', version: '1' } } });
+    expect(initialize.status).toBe(200);
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    const proof = vi.spyOn((f.runtime as any).bundle.provider, 'verifyBinding');
+    try {
+      const methods = ['model/list', 'permissionProfile/list', 'config/read'];
+      const responses = await Promise.all(methods.map((method, index) => rpc({ id: index + 2, method })));
+      expect(responses.map(response => response.status)).toEqual([200, 200, 200]);
+      expect(await Promise.all(responses.map(response => response.json()))).toEqual(
+        methods.map((method, index) => ({ id: index + 2, result: { method } })),
+      );
+      expect(f.frames.filter(frame => methods.includes(frame.method)).map(frame => frame.method).sort()).toEqual([...methods].sort());
+      expect(proof).toHaveBeenCalledTimes(methods.length);
+    } finally { proof.mockRestore(); }
+  } finally { await gateway.close(); }
+});
+
 it('另一台设备正在握手时，公开项目目录和会话初始化都返回成功', async () => {
   const f = await gatewayRemote();
   const other = { environmentId: 'remote-env', installationId: 'remote-install' };

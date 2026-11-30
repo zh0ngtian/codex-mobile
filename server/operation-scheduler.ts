@@ -112,7 +112,8 @@ export class OperationScheduler {
   }
   hasLegacyOperation(id: string) { return this.#legacyIds?.has(id) ?? true; }
   directRpc(context: OperationContext, sessionId: string, envelope: PublicRpcEnvelope, original: SessionCallOptions): Promise<RpcMessage> {
-    return this.own(() => this.budget(async call => {
+    return this.own(() => this.budget(async budget => {
+      const call = { ...budget, remoteAuthorization: original.remoteAuthorization };
       const sessions = await this.sessions(context, call);
       const response = await sessions.publicRpc(sessionId, envelope, call);
       this.snapshots.put(context, envelope.message, response);
@@ -120,7 +121,9 @@ export class OperationScheduler {
         if (isNavigationResume(envelope.message)) this.observeNavigation(context, envelope.message, response, sessionId);
         else await this.#options.onResponse?.(context, envelope.message, response, sessionId);
       }
-      const fence = await this.#options.resolver.authorizeOperation(context, 'read', call.signal); fence();
+      const fence = call.remoteAuthorization?.assertCurrent ??
+        await this.#options.resolver.authorizeOperation(context, 'read', call.signal);
+      fence();
       return response;
     }, original));
   }
@@ -692,10 +695,11 @@ export class OperationScheduler {
   }
   private async sessions(context: OperationContext, call: SessionCallOptions): Promise<HttpSessions> {
     const resolver = this.#options.resolver;
-    const target = context.mode === 'remote' ? await resolver.resolve({ mode: 'remote', gatewayId: context.gatewayId, account: {
+    const target = call.remoteAuthorization?.target ?? (context.mode === 'remote' ? await resolver.resolve({ mode: 'remote', gatewayId: context.gatewayId, account: {
       accountId: context.managed.accountId, accountUserId: context.managed.accountUserId, ...(Object.hasOwn(context.managed, 'userId') ? { userId: context.managed.userId } : {}),
-    }, target: context.target }, call.signal) : await resolver.resolve(undefined, call.signal);
-    const fence = await resolver.authorizeOperationExecution(context, call.signal); fence.assertCurrent(); this.assertOpen();
+    }, target: context.target }, call.signal) : await resolver.resolve(undefined, call.signal));
+    const fence = await resolver.authorizeOperationExecution(context, call.signal, undefined, call.remoteAuthorization);
+    fence.assertCurrent(); this.assertOpen();
     const binding = key([context, target.descriptor.authorizationKey]);
     let sessions = this.#sessions.get(binding);
     if (sessions && !sessions.consumersAvailable) {
