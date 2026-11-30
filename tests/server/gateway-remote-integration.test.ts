@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { OperationQueue } from '../../server/operation-queue.js';
 import { OperationScheduler } from '../../server/operation-scheduler.js';
 import { GatewayRemoteServices } from '../../server/gateway-remote-services.js';
-import { HOSTED_SESSION_ID } from '../../server/http-session.js';
+import { HOSTED_SESSION_ID, HttpSessions } from '../../server/http-session.js';
 import { rpcSignatureInput } from '../../server/rpc-replay.js';
 import { canonical } from '../../server/follow-ups.js';
 import { until } from './remote-session-fixture.js';
@@ -15,8 +15,10 @@ import { createGateway } from '../../server/gateway.js';
 import * as projectReader from '../../server/codex-projects.js';
 import { gatewayRemote } from './fixtures/gateway-remote.js';
 
-it('每条远程设置读取在已连接会话上只获取一次完整授权证明', async () => {
-  const f = await gatewayRemote(message => ({ method: message.method }));
+it('已连接远程会话的设置读取和创建对话各只获取一次完整授权证明', async () => {
+  const threadId = randomUUID();
+  const f = await gatewayRemote(message => message.method === 'thread/start'
+    ? { thread: { id: threadId } } : { method: message.method });
   const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
     staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver, accessToken: 'test-token' });
   const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
@@ -36,8 +38,49 @@ it('每条远程设置读取在已连接会话上只获取一次完整授权证�
       );
       expect(f.frames.filter(frame => methods.includes(frame.method)).map(frame => frame.method).sort()).toEqual([...methods].sort());
       expect(proof).toHaveBeenCalledTimes(methods.length);
+      proof.mockClear();
+      const created = await rpc({ id: 5, method: 'thread/start', params: { cwd: null } });
+      expect(created.status).toBe(200);
+      expect(await created.json()).toMatchObject({ result: { thread: { id: threadId } } });
+      expect(proof).toHaveBeenCalledTimes(1);
     } finally { proof.mockRestore(); }
   } finally { await gateway.close(); }
+});
+
+it('远程网页可等待同一游标的新事件，等待和交付共用一次完整授权', async () => {
+  const f = await gatewayRemote();
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver, accessToken: 'test-token' });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ token: 'test-token', mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
+  const controller = new AbortController();
+  try {
+    const initialize = await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name: 'events-test', version: '1' } } });
+    expect(await initialize.json()).toMatchObject({ result: { gateway: { eventLongPolling: true } } });
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    const endpoint = new URL(url);
+    endpoint.pathname = '/api/events';
+    const first = await (await fetch(endpoint)).json() as any;
+    endpoint.searchParams.set('after', String(first.cursor));
+    endpoint.searchParams.set('epoch', first.epoch);
+    endpoint.searchParams.set('wait', '1');
+    const proof = vi.spyOn((f.runtime as any).bundle.provider, 'verifyBinding');
+    try {
+      const poll = fetch(endpoint, { signal: controller.signal });
+      void poll.catch(() => {});
+      await until(() => proof.mock.calls.length > 0);
+      const notification = { method: 'item/completed', params: {
+        threadId: 'thread', turnId: 'turn', item: { id: 'answer', type: 'agentMessage', text: '新回复' },
+      } };
+      f.prompts.get('events-test')!(notification);
+      const response = await poll;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ epoch: first.epoch, cursor: first.cursor + 1, messages: [notification] });
+      // 事件来自上游自己的授权，前后 HTTP 读取边界只用请求入口的证明。
+      expect(proof).toHaveBeenCalledTimes(2);
+    } finally { proof.mockRestore(); }
+  } finally { controller.abort(); await gateway.close(); }
 });
 
 it('另一台设备正在握手时，公开项目目录和会话初始化都返回成功', async () => {
@@ -201,7 +244,7 @@ it('官方 Relay 断开时保留客户端连接，恢复后旧审批不能提交
     expect((await httpRequest({ method: 'initialized' })).status).toBe(200);
     const events = await fetch(url('/api/events'));
     expect(events.status).toBe(200);
-    const { epoch: originalEpoch } = await events.json() as { epoch: string };
+    const { epoch: originalEpoch, cursor } = await events.json() as { epoch: string; cursor: number };
     socket = new WebSocket(wsUrl);
     await new Promise<void>((resolve, reject) => { socket!.once('open', resolve); socket!.once('error', reject); });
     const wsMessages: any[] = [];
@@ -219,10 +262,20 @@ it('官方 Relay 断开时保留客户端连接，恢复后旧审批不能提交
     f.prompts.get('stream')!(prompt);
     await until(() => wsMessages.some(message => message.method === prompt.method));
     const originalApproval = wsMessages.find(message => message.method === prompt.method).id;
+    const pendingPage = url('/api/events');
+    pendingPage.searchParams.set('epoch', originalEpoch);
+    pendingPage.searchParams.set('after', String(cursor));
+    pendingPage.searchParams.set('wait', '1');
+    const readEvents = vi.spyOn(HttpSessions.prototype, 'readEvents');
+    const pending = fetch(pendingPage, { signal: AbortSignal.timeout(4000) });
+    void pending.catch(() => {});
+    try { await until(() => readEvents.mock.calls.some(call => call[0] === sessionId && call[4] === true)); }
+    finally { readEvents.mockRestore(); }
     const target = { env_id: 'local-env', installation_id: 'local-install', kind: 'single', online: false, busy: false };
     f.setTargets([target]); await f.runtime.refreshTargets();
     f.connections[0]!.terminate();
     await until(() => f.runtime.status().state === 'offline');
+    expect((await pending).status).toBe(204);
     const paused = await fetch(url('/api/events'));
     expect(paused.status).toBe(204);
     expect(await paused.text()).toBe('');
@@ -344,7 +397,10 @@ it('一次迁移保留追问终态和原UUID，缺WAL的已领取项不重发，
   } finally { await gateway.close(); }
 }, 15000);
 
-it('Remote 只读导航不等待观察登记，关闭仍等待后台登记收尾', async () => {
+it.each([
+  { method: 'thread/resume', params: { threadId: 'test', excludeTurns: true, initialTurnsPage: { limit: 5, itemsView: 'summary' } } },
+  { method: 'thread/start', params: { cwd: null } },
+])('Remote $method 不等待观察登记，关闭仍等待后台登记收尾', async ({ method, params }) => {
   const f = await gatewayRemote();
   const context = await f.resolver.operationContext(f.reference);
   const services = await GatewayRemoteServices.create(await f.resolver.resolve(f.reference), f.gatewayHome);
@@ -365,7 +421,7 @@ it('Remote 只读导航不等待观察登记，关闭仍等待后台登记收尾
     await scheduler.protocol({ context, sessionId, requestId: randomUUID(), message: { id: 1, method: 'initialize', params: {} } }, call());
     navigation = scheduler.directRpc(context, sessionId, {
       requestId: randomUUID(),
-      message: { id: 2, method: 'thread/resume', params: { threadId: 'test', excludeTurns: true, initialTurnsPage: { limit: 5, itemsView: 'summary' } } },
+      message: { id: 2, method, params },
     }, call());
     await until(() => onResponse.mock.calls.length === 1);
     const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('观察登记阻塞导航'), 300); });

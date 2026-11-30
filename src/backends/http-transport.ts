@@ -23,6 +23,8 @@ function persistentWrite(operation: PendingWrite): PendingWrite {
   };
 }
 const pendingWrites = new Map<string, Map<string, PendingWrite>>();
+const eventPollPaused = Symbol("event poll paused");
+const submitsTurn = (method?: string) => method === "turn/start" || method === "turn/steer";
 
 export class RemoteGatewayError extends Error {
   readonly status = 503;
@@ -75,7 +77,8 @@ export class HttpRpcTransport extends EventTarget {
   private epoch = "";
   private initialized = false;
   private directRequests = false;
-  private polling = false;
+  private eventLongPolling = false;
+  private eventPoll?: AbortController;
   private catchingUp = true;
   private catchUpAnnounced = false;
   private active = false;
@@ -180,8 +183,7 @@ export class HttpRpcTransport extends EventTarget {
     catch { /* 配额不足时不影响当前页面的同 ID 对账。 */ }
   }
 
-  private async fetchJson(path: string, init: RequestInit = {}, params: Record<string, string> = {}, timeoutMs = 10_000) {
-    const controller = new AbortController();
+  private async fetchJson(path: string, init: RequestInit = {}, params: Record<string, string> = {}, timeoutMs = 10_000, controller = new AbortController()) {
     this.controllers.add(controller);
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -282,6 +284,7 @@ export class HttpRpcTransport extends EventTarget {
     };
     if (signature) this.inflightWrites.add(requestId);
     if (signature && message.method && message.id != null) this.inflightRpcWrites.set(message.id, operation);
+    if (this.eventLongPolling && submitsTurn(message.method)) this.schedule(0);
     try {
       for (let attempt = 0; (attempt < 3 || !signature && Date.now() < deadline) && this.readyState === 1; attempt++) {
         try {
@@ -319,8 +322,9 @@ export class HttpRpcTransport extends EventTarget {
       }
       if (signature) { this.writes.delete(signature); this.saveWrites(); if (operation.legacyOutbox) await gatewayOutbox.remove(requestId); }
       if (message.method === 'initialize' && !response.error) {
-        const gateway = (response.result as { gateway?: { directRequests?: boolean } } | undefined)?.gateway;
+        const gateway = (response.result as { gateway?: { directRequests?: boolean; eventLongPolling?: boolean } } | undefined)?.gateway;
         this.directRequests = gateway?.directRequests === true;
+        this.eventLongPolling = this.config.gatewayMode === 'remote' && gateway?.eventLongPolling === true;
       }
       if (message.id != null && message.method) this.emit({ ...response, id: message.id });
       else if (response.error) throw new Error(response.error.message);
@@ -328,7 +332,7 @@ export class HttpRpcTransport extends EventTarget {
         this.initialized = true;
         this.firstPoll = this.poll();
         this.scheduleOperations(0);
-      } else if (!response.error && (message.method === "turn/start" || message.method === "turn/steer")) {
+      } else if (!response.error && submitsTurn(message.method)) {
         this.active = true;
         this.schedule(0);
       } else if (!message.method && message.id != null && operation.epoch === this.epoch) {
@@ -409,26 +413,35 @@ export class HttpRpcTransport extends EventTarget {
     this.operationTimer = undefined;
     this.operationDueAt = 0;
     if (isClientForeground()) { void this.poll(); void this.reconcileOperations(); }
+    else if (this.eventLongPolling) this.eventPoll?.abort(eventPollPaused);
   };
+
+  private shouldWaitForEvents() {
+    return this.eventLongPolling && !this.latestRequests.length && !this.answeredRequests.size &&
+      (this.active || [...this.inflightRpcWrites.values()].some(operation => submitsTurn(operation.message.method)));
+  }
 
   private schedule(delay?: number) {
     clearTimeout(this.timer);
     if (this.readyState !== 1 || !this.initialized || !isClientForeground()) return;
-    this.timer = setTimeout(() => void this.poll(), delay ?? (this.hasMore && !this.failures ? 0 : this.failures
-      ? Math.min(30_000, 3_000 * 2 ** this.failures) : this.active ? 3_000 : 15_000));
+    const interval = this.failures ? Math.min(30_000, 3_000 * 2 ** this.failures)
+      : this.hasMore || this.shouldWaitForEvents() ? 0 : this.active ? 3_000 : 15_000;
+    this.timer = setTimeout(() => void this.poll(), delay ?? interval);
   }
 
   private async poll() {
-    if (!this.initialized || this.polling || this.readyState !== 1 || !isClientForeground()) return;
+    if (!this.initialized || this.eventPoll || this.readyState !== 1 || !isClientForeground()) return;
     clearTimeout(this.timer);
-    this.polling = true;
+    const controller = new AbortController();
+    this.eventPoll = controller;
     try {
       const remote = this.config.gatewayMode === "remote";
       // 网关可能正在恢复逻辑会话，等待其原 60 秒处理窗口结束。
       const payload = await this.fetchJson("/api/events", {}, { after: String(this.cursor),
         ...(remote && this.epoch ? { epoch: this.epoch } : {}),
-      }, remote ? 65_000 : undefined) as PollResponse | null;
-      if (this.readyState !== 1 || !isClientForeground()) return;
+        ...(this.epoch && !this.hasMore && this.shouldWaitForEvents() ? { wait: "1" } : {}),
+      }, remote ? 65_000 : undefined, controller) as PollResponse | null;
+      if (this.readyState !== 1 || controller.signal.aborted || !isClientForeground()) return;
       if (!payload) { this.failures++; this.sync(true, true); return; }
       const restoredSession = Boolean(this.epoch && this.epoch !== payload.epoch);
       if (restoredSession && !remote) { this.close(4001, "gateway session changed"); return; }
@@ -467,15 +480,15 @@ export class HttpRpcTransport extends EventTarget {
       this.failures = 0;
       this.sync(false);
     } catch (reason) {
-      if (this.readyState !== 1) return;
+      if (this.readyState !== 1 || controller.signal.reason === eventPollPaused) return;
       this.failures++;
       const status = (reason as { status?: number }).status;
       this.sync(true, this.config.gatewayMode === "remote" && status !== undefined && status !== 401);
       // Remote 暂时不可读不撤销手机至网关的提交能力；写入仍按原上下文由网关核验。
       if (status === 401 || (status === 503 && this.config.gatewayMode !== 'remote')) this.close(4001, "upstream unavailable");
     } finally {
-      this.polling = false;
-      this.schedule();
+      this.eventPoll = undefined;
+      this.schedule(controller.signal.reason === eventPollPaused ? 0 : undefined);
     }
   }
 

@@ -1,7 +1,7 @@
 import { SidechatHistory } from './sidechat-history.js';
 import { sidechatReplayItems, type SidechatReplayOptions } from './sidechat-replay.js';
 import { performance } from 'node:perf_hooks';
-import { ResolvedRemoteTarget, TargetResolver, type RemoteRpcAuthorization } from './targets.js';
+import { ResolvedRemoteTarget, TargetResolver, type RemoteRequestAuthorization } from './targets.js';
 import { sameRemoteManaged } from './remote/runtime-state.js';
 import type { OperationContext } from './operation-queue.js';
 import type { GatewayAttachments } from './gateway-attachments.js';
@@ -49,7 +49,7 @@ export interface HttpSessionRemoteOptions {
   sidechatReplay: Required<Pick<SidechatReplayOptions, 'files' | 'resolveReference'>>;
   isAvailable?: () => boolean;
 }
-export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRpcAuthorization }
+export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRequestAuthorization }
 /** 仅可信scheduler传入；attemptId沿用本次ledger claim token，不能由HTTP参数构造。 */
 export interface SessionDispatchAttempt { sessionId: string; requestId: string; attemptId: string }
 export type SessionDispatchResult = Readonly<
@@ -269,6 +269,7 @@ class Session {
   nextSnapshotCursor = Number.MAX_SAFE_INTEGER;
   items = new Map<string, RpcMessage>();
   pending = new Map<string | number, RpcMessage>();
+  private readonly eventReaders = new Set<() => void>();
   running = new Set<string>();
   operations = new Map<string, Operation>();
   waiting = new Map<string | number, Waiting>();
@@ -415,6 +416,7 @@ class Session {
     this.sentInitialized = false; this.sendingInitialized = undefined;
     this.epoch = randomUUID(); if (this.memoryOnly) this.operations.clear(); this.pending.clear(); this.running.clear(); this.history = []; this.historyBytes = 0;
     this.snapshots.clear(); this.snapshotBytes = 0; this.snapshotPages.clear(); this.frozenSnapshots.clear(); this.frozenBytes = 0; this.items.clear();
+    this.wakeEventReaders();
     for (const waiter of this.waiting.values()) waiter.reject(uncertain());
     this.waiting.clear();
     for (const voice of this.voices) voice.close(1011, "app-server disconnected");
@@ -531,7 +533,7 @@ class Session {
       const bytes = Buffer.byteLength(JSON.stringify(message));
       const retained = [...this.pending.values()].reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       if ((!this.pending.has(message.id) && this.pending.size >= 128) || retained + bytes > MAX_APPROVAL_BYTES) return;
-      this.pending.set(message.id, message); return;
+      this.pending.set(message.id, message); this.wakeEventReaders(); return;
     }
     this.receive(message, transient);
   }
@@ -558,6 +560,7 @@ class Session {
         return;
       }
       this.pending.set(message.id, message);
+      this.wakeEventReaders();
       this.notifications?.observe(message);
       this.hostedObserver?.(message);
       return;
@@ -648,6 +651,7 @@ class Session {
     const bytes = Buffer.byteLength(JSON.stringify(message));
     const event = { cursor: ++this.cursor, message, bytes };
     this.history.push(event); this.historyBytes += bytes;
+    this.wakeEventReaders();
     // Origin authorization is a live event, never a reconnect/reset snapshot or durable operation replay.
     if (method === "mobile/turn/accepted") {
       while (this.history.length > MAX_EVENTS || this.historyBytes > MAX_EVENT_BYTES) this.historyBytes -= this.history.shift()!.bytes;
@@ -672,6 +676,24 @@ class Session {
       if (oldest.startsWith("item:") && this.items.get(oldest.slice(5)) === removed.message) this.items.delete(oldest.slice(5));
     }
     while (this.items.size > MAX_EVENTS) this.items.delete(this.items.keys().next().value!);
+  }
+
+  private wakeEventReaders() {
+    for (const wake of this.eventReaders) wake();
+  }
+
+  waitForEvent(signal?: AbortSignal) {
+    return new Promise<void>(resolve => {
+      const wake = () => {
+        clearTimeout(timer); this.eventReaders.delete(wake);
+        signal?.removeEventListener('abort', wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, 15000); timer.unref();
+      this.eventReaders.add(wake);
+      signal?.addEventListener('abort', wake, { once: true });
+      if (this.closed || signal?.aborted) wake();
+    });
   }
 
   events(after: number, previousEpoch?: string) {
@@ -1057,6 +1079,7 @@ class Session {
 
   async close() {
     this.closed = true;
+    this.wakeEventReaders();
     for (const voice of this.voices) voice.terminate();
     await this.connecting?.catch(() => {});
     if (this.socket) await this.closeSocket(this.socket).catch(() => {});
@@ -1482,12 +1505,18 @@ export class HttpSessions {
     authorization?.(); assertCall(call); assertRemoteOperation();
   }
   /** 与内部调度的协议/审批共用同一真实Session；公开路由保持原实现。 */
-  async readEvents(sessionId: string, after: number, call: SessionCallOptions, previousEpoch?: string) {
+  async readEvents(sessionId: string, after: number, call: SessionCallOptions, previousEpoch?: string, wait = false) {
     let authorization: (() => void) | undefined;
     const result = await this.withCall(call, async (call, authorize) => {
       authorization = authorize;
       const session = this.session(sessionId, authorize);
-      if (this.options.remote) await session.restoreReadConnection(call);
+      if (!this.options.remote) return session.events(after, previousEpoch);
+      await session.restoreReadConnection(call);
+      const events = session.events(after, previousEpoch);
+      if (!wait || previousEpoch !== events.epoch || events.reset || events.messages.length || events.requests.length) return events;
+      await session.waitForEvent(call.signal);
+      if (session.closed || !session.ready || !session.open) throw new RemoteSendError('Remote 事件会话已断开', false, undefined, 'network');
+      authorize?.();
       return session.events(after, previousEpoch);
     });
     authorization?.(); assertCall(call); assertRemoteOperation(); return result;

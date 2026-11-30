@@ -66,10 +66,10 @@ export class ThreadObserver {
     });
     this.saving = work; return work;
   }
-  async opened(context: OperationContext, threadId: string, phone?: string) {
+  async opened(context: OperationContext, threadId: string, phone?: string, assertCurrent?: () => void) {
     if (context.mode !== 'remote' || !threadId || threadId.length > 1024 || this.closed) return;
     await this.ready;
-    const fence = await this.options.resolver.authorizeOperation(context, 'read'); fence();
+    const fence = assertCurrent ?? await this.options.resolver.authorizeOperation(context, 'read'); fence();
     const id = hash([context, threadId]);
     let record = this.records.get(id);
     if (!record) { record = { version: 1, id, context: structuredClone(context), threadId, lastBusinessUpdate: this.now(), released: false }; this.records.set(id, record); }

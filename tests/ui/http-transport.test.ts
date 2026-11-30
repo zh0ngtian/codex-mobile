@@ -663,6 +663,38 @@ describe("HTTP 文字传输", () => {
     expect(pulls).toBe(3);
   });
 
+  it("远程网关支持等待事件时，收到游标后持续接收并在后台取消等待", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const polls: { url: URL; signal?: AbortSignal | null }[] = [];
+    const transport = setup((async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname !== '/api/events') return new Response(JSON.stringify({
+        result: { gateway: { directRequests: true, eventLongPolling: true } },
+      }));
+      polls.push({ url, signal: init?.signal });
+      if (polls.length === 1) return events();
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }));
+    }) as typeof fetch, 'wait-for-events', 'remote');
+    await vi.advanceTimersByTimeAsync(0);
+    await transport.send(JSON.stringify({ id: 1, method: 'initialize', params: {} }));
+    await transport.send(JSON.stringify({ method: 'initialized', params: {} }));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(polls).toHaveLength(2);
+    expect(polls[0].url.searchParams.has('wait')).toBe(false);
+    expect(polls[1].url.searchParams.get('wait')).toBe('1');
+    expect(polls[1].url.searchParams.get('after')).toBe('1');
+    expect(polls[1].url.searchParams.get('epoch')).toBe('first');
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(polls[1].signal?.aborted).toBe(true);
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(polls).toHaveLength(3);
+  });
+
   it("拉取失败保留连接与最近状态，退避后恢复", async () => {
     vi.useFakeTimers();
     let pulls = 0;

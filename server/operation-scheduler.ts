@@ -27,7 +27,7 @@ interface Options {
   remoteConsumers: (context: Readonly<OperationContext>, target: ResolvedRemoteTarget, call: SessionCallOptions) =>
     RemoteSessionConsumers | Promise<RemoteSessionConsumers>;
   localSessions?: HttpSessions;
-  onResponse?: (context: Readonly<OperationContext>, message: RpcMessage, response: RpcMessage, sessionId: string) => Promise<void>;
+  onResponse?: (context: Readonly<OperationContext>, message: RpcMessage, response: RpcMessage, sessionId: string, assertCurrent?: OperationAuthorizationFence) => Promise<void>;
   onEvents?: (context: Readonly<OperationContext>, sessionId: string, events: { messages: RpcMessage[]; requests: RpcMessage[] }) => void;
   onSessions?: (context: Readonly<OperationContext>, sessions: HttpSessions) => void;
   attachments?: GatewayAttachments;
@@ -118,8 +118,10 @@ export class OperationScheduler {
       const response = await sessions.publicRpc(sessionId, envelope, call);
       this.snapshots.put(context, envelope.message, response);
       if (response.error == null) {
-        if (isNavigationResume(envelope.message)) this.observeNavigation(context, envelope.message, response, sessionId);
-        else await this.#options.onResponse?.(context, envelope.message, response, sessionId);
+        if (isNavigationResume(envelope.message)) this.observeResponse(context, envelope.message, response, sessionId);
+        else if (context.mode === 'remote' && envelope.message.method === 'thread/start') {
+          this.observeResponse(context, envelope.message, response, sessionId, call.remoteAuthorization?.assertCurrent);
+        } else await this.#options.onResponse?.(context, envelope.message, response, sessionId);
       }
       const fence = call.remoteAuthorization?.assertCurrent ??
         await this.#options.resolver.authorizeOperation(context, 'read', call.signal);
@@ -145,7 +147,9 @@ export class OperationScheduler {
     return this.own(() => this.submitRpc(input, call));
   }
   protocol(input: { context: OperationContext; sessionId: string; requestId: string; message: RpcMessage }, original?: SessionCallOptions) { return this.own(() => this.protocolRpc(input, original)); }
-  events(context: OperationContext, sessionId: string, after: number, original?: SessionCallOptions, previousEpoch?: string) { return this.own(() => this.sessionEvents(context, sessionId, after, original, previousEpoch)); }
+  events(context: OperationContext, sessionId: string, after: number, original?: SessionCallOptions, previousEpoch?: string, wait = false) {
+    return this.own(() => this.sessionEvents(context, sessionId, after, original, previousEpoch, wait));
+  }
   result(id: string, original?: SessionCallOptions): Promise<SessionDispatchResult> { return this.own(() => this.readResult(id, original)); }
   /** 本地只读复用原 Session 的瞬态幂等缓存，不触碰共享耐久账本。 */
   localRead(context: OperationContext, sessionId: string, envelope: PublicRpcEnvelope, original: SessionCallOptions): Promise<RpcMessage> {
@@ -153,17 +157,16 @@ export class OperationScheduler {
     return this.own(() => this.budget(async call => {
       const sessions = await this.sessions(context, call);
       const response = await sessions.publicRpc(sessionId, envelope, call);
-      if (isNavigationResume(envelope.message) && response.error == null) this.observeNavigation(context, envelope.message, response, sessionId);
+      if (isNavigationResume(envelope.message) && response.error == null) this.observeResponse(context, envelope.message, response, sessionId);
       return response;
     }, original));
   }
-  private observeNavigation(context: OperationContext, message: RpcMessage, response: RpcMessage, sessionId: string) {
+  private observeResponse(...args: Parameters<NonNullable<Options['onResponse']>>) {
     const onResponse = this.#options.onResponse;
     if (!onResponse) return;
     // 观察登记归网关持有，手机返回或断开不等待其磁盘写入；close 仍等待它结束。
-    void this.own(() => withIndependentRemoteOperation(() => this.assertOpen(), async () => {
-      await onResponse(context, message, response, sessionId);
-    })).catch(error => { this.lastError = error; });
+    void this.own(() => withIndependentRemoteOperation(() => this.assertOpen(), () => onResponse(...args)))
+      .catch(error => { this.lastError = error; });
   }
   operation(id: string, routeContext: OperationContext, sessionId: string, original?: SessionCallOptions, expected?: { message: RpcMessage; epoch?: string }) {
     routeContext = structuredClone(routeContext);
@@ -561,13 +564,15 @@ export class OperationScheduler {
     }, original);
     delivery(); assertRemoteOperation(); return result;
   }
-  private async sessionEvents(context: OperationContext, sessionId: string, after: number, original?: SessionCallOptions, previousEpoch?: string) {
+  private async sessionEvents(context: OperationContext, sessionId: string, after: number, original?: SessionCallOptions, previousEpoch?: string, wait = false) {
     context = structuredClone(context); const parents = captureRemoteOperation(); let delivery = () => {};
     if (sessionId === SIDECHAT || !UUID.test(sessionId) || !Number.isSafeInteger(after) || after < 0) throw new TypeError('需要原Session与合法事件游标');
-    const result = await this.budget(async call => {
-      const sessions = await this.sessions(context, call); const result = await sessions.readEvents(sessionId, after, call, previousEpoch);
+    const result = await this.budget(async budget => {
+      const call = { ...budget, remoteAuthorization: original?.remoteAuthorization };
+      const sessions = await this.sessions(context, call); const result = await sessions.readEvents(sessionId, after, call, previousEpoch, wait);
       this.#options.onEvents?.(context, sessionId, result);
-      const fence = await this.#options.resolver.authorizeOperation(context, 'read', call.signal);
+      const fence = call.remoteAuthorization?.assertCurrent ??
+        await this.#options.resolver.authorizeOperation(context, 'read', call.signal);
       delivery = () => { fence(); parents(); this.assertOpen(); if (call.signal?.aborted || performance.now() >= call.deadline) throw new Error('事件原预算已结束'); };
       delivery(); return result;
     }, original);

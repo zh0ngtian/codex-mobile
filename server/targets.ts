@@ -38,7 +38,7 @@ interface ExecutionAuthorization {
   assertCurrent: OperationAuthorizationFence;
   assertLive: OperationAuthorizationFence;
 }
-export interface RemoteRpcAuthorization {
+export interface RemoteRequestAuthorization {
   readonly context: Readonly<RemoteOperationContext>;
   readonly target: ResolvedRemoteTarget;
   assertCurrent(): void;
@@ -217,7 +217,7 @@ export class TargetResolver {
     const scope = await (handle as ResolvedRemoteTarget).remoteScope(signal);
     return remoteOperationContext(descriptor, scope.managed);
   }
-  async authorizeRemoteRpc(reference: RemoteTargetReference, signal: AbortSignal): Promise<RemoteRpcAuthorization> {
+  async authorizeRemoteRequest(reference: RemoteTargetReference, signal: AbortSignal): Promise<RemoteRequestAuthorization> {
     const { target, binding, runtime } = await this.resolveRemote(reference, signal);
     const context = remoteOperationContext(target.descriptor, binding.managed);
     const execution = Object.freeze({
@@ -242,7 +242,7 @@ export class TargetResolver {
     return (await this.operationAuthorization(context, action === 'claim', signal)).assertCurrent;
   }
   /** 后续可信scheduler在最后await后交付正文用assertCurrent；传输组合只能使用无FS assertLive。 */
-  async authorizeOperationExecution(context: OperationContext, signal?: AbortSignal, target?: ResolvedRemoteTarget, request?: RemoteRpcAuthorization) {
+  async authorizeOperationExecution(context: OperationContext, signal?: AbortSignal, target?: ResolvedRemoteTarget, request?: RemoteRequestAuthorization) {
     if (request) {
       signal?.throwIfAborted();
       return request.forExecution(this, context, target);

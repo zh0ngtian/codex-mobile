@@ -213,10 +213,10 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
         uploadMeter: bundle.meter, isAvailable: () => bundle.services.ready,
         titleSummary: (threadId, automatic, call) => summarize(bundle.services.titles, bundle.notifications, threadId, automatic, call) };
     },
-    async onResponse(context, message, response, sessionId) {
+    async onResponse(context, message, response, sessionId, assertCurrent) {
       if (message.method !== 'thread/resume' && message.method !== 'thread/start') return;
       const threadId = (response.result as any)?.thread?.id ?? message.params?.threadId;
-      if (typeof threadId === 'string') await conversationObserver?.opened(context as OperationContext, threadId, sessionId);
+      if (typeof threadId === 'string') await conversationObserver?.opened(context as OperationContext, threadId, sessionId, assertCurrent);
     },
     onEvents(context, sessionId, events) {
       conversationObserver?.touch(context as OperationContext, sessionId);

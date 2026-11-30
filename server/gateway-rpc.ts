@@ -69,7 +69,8 @@ export class GatewayRpc {
       if (message.method === 'initialize' && this.scheduler.directRequests && (result.message as RpcMessage).error == null) {
         const upstream = result.message.result as Record<string, unknown>;
         return { status: 200, body: { ...result.message, result: { ...upstream,
-          gateway: { ...(upstream?.gateway as object), directRequests: true, readSnapshotFallback: true },
+          gateway: { ...(upstream?.gateway as object), directRequests: true, readSnapshotFallback: true,
+            ...(context.mode === 'remote' ? { eventLongPolling: true } : {}) },
         } } };
       }
       return { status: 200, body: result.message };
@@ -121,10 +122,12 @@ export class GatewayRpc {
       const sessionId = url.searchParams.get('sessionId') ?? '';
       if (!UUID.test(sessionId) || [HOSTED_SESSION_ID, SIDECHAT].includes(sessionId)) reject(400, 'Session ID 无效或保留');
       const rpcPost = url.pathname === '/api/rpc' && request.method === 'POST';
+      const eventGet = url.pathname === '/api/events' && request.method === 'GET';
       const directEnvelope = reference && rpcPost && this.scheduler.directRequests ? await readRpcEnvelope(request) : undefined;
-      const remoteAuthorization = reference && directEnvelope && !['initialize', 'initialized'].includes(directEnvelope.message.method ?? '') &&
-        (isReadOnlyRpc(directEnvelope.message) || !this.scheduler.hasLegacyOperation(directEnvelope.requestId))
-        ? await this.resolver.authorizeRemoteRpc(reference, call.signal) : undefined;
+      const directRpc = directEnvelope && !['initialize', 'initialized'].includes(directEnvelope.message.method ?? '') &&
+        (isReadOnlyRpc(directEnvelope.message) || !this.scheduler.hasLegacyOperation(directEnvelope.requestId));
+      const remoteAuthorization = reference && (directRpc || eventGet)
+        ? await this.resolver.authorizeRemoteRequest(reference, call.signal) : undefined;
       const context = remoteAuthorization?.context ?? await this.resolver.operationContext(reference, call.signal);
       let value: unknown; let status = 200;
       if (url.pathname === '/api/read-snapshot' && request.method === 'POST') {
@@ -149,10 +152,12 @@ export class GatewayRpc {
         const envelope = directEnvelope ?? await readRpcEnvelope(request);
         readOnly = isReadOnlyRpc(envelope.message) || ['initialize', 'initialized'].includes(envelope.message.method ?? '');
         const result = await this.dispatch(context, sessionId, envelope, { ...call, remoteAuthorization }); status = result.status; value = result.body;
-      } else if (url.pathname === '/api/events' && request.method === 'GET') {
+      } else if (eventGet) {
         const previousEpoch = context.mode === 'remote' ? url.searchParams.get('epoch') ?? undefined : undefined;
         if (previousEpoch !== undefined && !UUID.test(previousEpoch)) reject(400, '事件会话代际无效');
-        value = await this.scheduler.events(context, sessionId, Number(url.searchParams.get('after') ?? '0'), call, previousEpoch);
+        const wait = context.mode === 'remote' && url.searchParams.get('wait') === '1';
+        value = await this.scheduler.events(context, sessionId, Number(url.searchParams.get('after') ?? '0'),
+          { ...call, remoteAuthorization }, previousEpoch, wait);
       } else if (url.pathname === '/api/operations' && request.method === 'GET') {
         const id = url.searchParams.get('requestId') ?? ''; if (!UUID.test(id)) reject(400, '请求 UUID 无效');
         const sessions = this.sessions.get(JSON.stringify(context));
