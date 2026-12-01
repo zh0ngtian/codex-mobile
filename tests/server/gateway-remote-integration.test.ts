@@ -47,7 +47,7 @@ it('已连接远程会话的设置读取和创建对话各只获取一次完整�
   } finally { await gateway.close(); }
 });
 
-it('远程网页可等待同一游标的新事件，等待和交付共用一次完整授权', async () => {
+it('远程网页在一次授权等待中收齐已就绪的连续事件', async () => {
   const f = await gatewayRemote();
   const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
     staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver, accessToken: 'test-token' });
@@ -76,13 +76,14 @@ it('远程网页可等待同一游标的新事件，等待和交付共用一次�
       const poll = fetch(endpoint, { signal: controller.signal });
       void poll.catch(() => {});
       await until(() => Boolean(waiting?.eventReaders.size));
-      const notification = { method: 'item/completed', params: {
-        threadId: 'thread', turnId: 'turn', item: { id: 'answer', type: 'agentMessage', text: '新回复' },
-      } };
-      f.prompts.get('events-test')!(notification);
+      const notifications = Array.from({ length: 8 }, (_, index) => ({ method: 'item/completed', params: {
+        threadId: 'thread', turnId: 'turn', item: { id: `answer-${index}`, type: 'agentMessage', text: '新回复' },
+      } }));
+      const publish = f.prompts.get('events-test')!;
+      for (const notification of notifications) publish(notification);
       const response = await poll;
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ epoch: first.epoch, cursor: first.cursor + 1, messages: [notification] });
+      expect(await response.json()).toMatchObject({ epoch: first.epoch, cursor: first.cursor + notifications.length, messages: notifications });
       // 当前同会话的等待请求已授权，收到的事件和这次 HTTP 交付共用其绑定证明。
       expect(proof).toHaveBeenCalledTimes(1);
     } finally { read.mockRestore(); proof.mockRestore(); }
@@ -128,8 +129,9 @@ it('本机授权测量记录真实 Relay 收发和首个完整回复标记', asy
     expect(await response.json()).toMatchObject({ messages: [{ method: 'item/started', params: {
       threadId, turnId: 'turn', item: { id: 'answer', type: 'agentMessage', text: marker },
     } }] });
-    expect(timing(response)).toEqual({ receivedAt: expect.any(Number), replyArrivedAt: expect.any(Number) });
+    expect(timing(response)).toEqual({ receivedAt: expect.any(Number), replyArrivedAt: expect.any(Number), replyPublishedAt: expect.any(Number) });
     expect(timing(response).replyArrivedAt).toBeGreaterThanOrEqual(start.returnedAt);
+    expect(timing(response).replyPublishedAt).toBeGreaterThanOrEqual(timing(response).replyArrivedAt);
     endpoint.searchParams.delete('wait');
     expect(timing(await fetch(endpoint))).toBeNull();
     const unauthorized = new URL(endpoint); unauthorized.searchParams.delete('token');
