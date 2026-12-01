@@ -52,7 +52,7 @@ export interface HttpSessionRemoteOptions {
 export interface RemoteReplyTiming {
   marker: string;
   method?: string;
-  data: { receivedAt: number; sentAt?: number; returnedAt?: number; historyMs?: number; replyArrivedAt?: number };
+  data: { receivedAt: number; sentAt?: number; returnedAt?: number; historyMs?: number; replyArrivedAt?: number; replyPublishedAt?: number };
 }
 export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRequestAuthorization; timing?: RemoteReplyTiming }
 /** 仅可信scheduler传入；attemptId沿用本次ledger claim token，不能由HTTP参数构造。 */
@@ -276,6 +276,7 @@ class Session {
   pending = new Map<string | number, RpcMessage>();
   private readonly eventReaders = new Set<() => void>();
   private readonly eventCalls = new Set<SessionCallOptions>();
+  private eventWakeScheduled = false;
   private replyTiming?: { trace: RemoteReplyTiming; threadId: string; itemId?: string; tail?: string };
   running = new Set<string>();
   operations = new Map<string, Operation>();
@@ -424,7 +425,7 @@ class Session {
     this.replyTiming = undefined;
     this.epoch = randomUUID(); if (this.memoryOnly) this.operations.clear(); this.pending.clear(); this.running.clear(); this.history = []; this.historyBytes = 0;
     this.snapshots.clear(); this.snapshotBytes = 0; this.snapshotPages.clear(); this.frozenSnapshots.clear(); this.frozenBytes = 0; this.items.clear();
-    this.wakeEventReaders();
+    this.wakeEventReaders(true);
     for (const waiter of this.waiting.values()) waiter.reject(uncertain());
     this.waiting.clear();
     for (const voice of this.voices) voice.close(1011, "app-server disconnected");
@@ -534,6 +535,7 @@ class Session {
     const trace = this.replyTiming?.trace;
     if (timing && trace?.marker === timing.marker && performance.timeOrigin + performance.now() - trace.data.receivedAt <= 120_000) {
       timing.data.replyArrivedAt = trace.data.replyArrivedAt;
+      timing.data.replyPublishedAt = trace.data.replyPublishedAt;
     }
   }
 
@@ -696,6 +698,12 @@ class Session {
     const bytes = Buffer.byteLength(JSON.stringify(message));
     const event = { cursor: ++this.cursor, message, bytes };
     this.history.push(event); this.historyBytes += bytes;
+    const reply = this.replyTiming;
+    const item = message.params?.item;
+    if (reply && reply.threadId === thread && reply.trace.data.replyArrivedAt !== undefined && reply.trace.data.replyPublishedAt === undefined &&
+      item?.type === 'agentMessage' && typeof item.text === 'string' && item.text.includes(reply.trace.marker)) {
+      reply.trace.data.replyPublishedAt = performance.timeOrigin + performance.now();
+    }
     this.wakeEventReaders();
     // Origin authorization is a live event, never a reconnect/reset snapshot or durable operation replay.
     if (method === "mobile/turn/accepted") {
@@ -723,8 +731,17 @@ class Session {
     while (this.items.size > MAX_EVENTS) this.items.delete(this.items.keys().next().value!);
   }
 
-  private wakeEventReaders() {
-    for (const wake of this.eventReaders) wake();
+  private wakeEventReaders(immediate = false) {
+    if (immediate || !this.remote) {
+      for (const wake of this.eventReaders) wake();
+    } else if (this.eventReaders.size && !this.eventWakeScheduled) {
+      // 当前同一轮事件循环中已接收的消息共用读请求，减少逐条启动的 HTTP 轮询。
+      this.eventWakeScheduled = true;
+      setImmediate(() => {
+        this.eventWakeScheduled = false;
+        for (const wake of this.eventReaders) wake();
+      });
+    }
   }
 
   waitForEvent(call: SessionCallOptions) {
@@ -1149,7 +1166,7 @@ class Session {
 
   async close() {
     this.closed = true;
-    this.wakeEventReaders();
+    this.wakeEventReaders(true);
     for (const voice of this.voices) voice.terminate();
     await this.connecting?.catch(() => {});
     if (this.socket) await this.closeSocket(this.socket).catch(() => {});
