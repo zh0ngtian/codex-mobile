@@ -63,10 +63,14 @@ export class GatewayRpc {
     const binding = JSON.stringify(context); const message = envelope.message;
     if (message.method === 'mobile/workspace/read') {
       const selection = workspaceSelection(message.params);
-      if (!this.workspace || context.mode !== 'remote' || !selection || message.id == null) reject(400, '无效的远程工作区读取');
+      const refresh = message.params?.refresh;
+      if (!this.workspace || context.mode !== 'remote' || !selection || message.id == null ||
+        (refresh !== undefined && typeof refresh !== 'boolean')) reject(400, '无效的远程工作区读取');
       const fence = call.remoteAuthorization?.assertCurrent ?? await this.resolver.authorizeOperation(context, 'read', call.signal);
       fence();
-      return { status: 200, body: { id: message.id, result: this.workspace.read(context, sessionId, selection) } };
+      const result = await this.workspace.read(context, sessionId, selection, call, refresh === true);
+      fence();
+      return { status: 200, body: { id: message.id, result } };
     }
     if (message.method === 'mobile/attachments/upload') reject(403, '附件请求只能由上传入口创建');
     if (['initialize', 'initialized'].includes(message.method ?? '')) {
