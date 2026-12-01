@@ -33,7 +33,9 @@ export async function followUpRequest(
   backend: BackendConfig,
   action?: FollowUpAction,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<FollowUpResult> {
+  signal?.throwIfAborted();
   if (backend.gatewayMode === 'remote' && !action && globalThis.indexedDB) {
     // 恢复仍在原目标上的手机待提交项；已尝试发送的项只查原收据。
     for (const entry of await gatewayOutbox.list()) if (entry.kind === 'follow-up' && transportNamespace(entry.route) === transportNamespace(backend)) {
@@ -43,11 +45,12 @@ export async function followUpRequest(
   const ordinary = action?.gatewayRpc === true;
   const url = gatewayUrl(backend, ordinary ? '/api/queue' : '/api/follow-ups');
   if (backend.token) url.searchParams.set('token', backend.token);
+  const timeout = (ms: number) => signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
   const response = await fetcher(url.toString(), {
     method: action ? 'POST' : 'GET',
     credentials: 'include',
     cache: 'no-store',
-    signal: AbortSignal.timeout(action?.action === 'steer' ? 70_000 : 15_000),
+    signal: timeout(action?.action === 'steer' ? 70_000 : 15_000),
     ...(action ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(action) } : {}),
   });
   const result = await response.json().catch(() => null);
@@ -56,7 +59,7 @@ export async function followUpRequest(
       ? t('设备网关需要升级以支持托管排队消息')
       : result?.error?.message ?? (response.status === 401 ? t('访问口令不正确') : t('设备网关返回 {status}', { status: response.status })), response.status);
   }
-  if (ordinary && response.ok) return followUpRequest(backend, undefined, fetcher);
+  if (ordinary && response.ok) return followUpRequest(backend, undefined, fetcher, signal);
   if (!Array.isArray(result?.items) || result.items.some((item: any) =>
     typeof item?.id !== 'string' || typeof item.threadId !== 'string' ||
     typeof item.inputText !== 'string' || typeof item.text !== 'string' ||
@@ -66,7 +69,7 @@ export async function followUpRequest(
   }
   if (backend.gatewayMode === 'remote' || backend.gatewayQueue) {
     const queueUrl = gatewayUrl(backend, '/api/queue');
-    const queue = await fetcher(queueUrl.toString(), { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    const queue = await fetcher(queueUrl.toString(), { credentials: 'include', cache: 'no-store', signal: timeout(15000) });
     if (!queue.ok) throw new HostedQueueError(t('共享队列暂时不可用'), queue.status);
     const shared = await queue.json();
     if (!Array.isArray(shared?.items)) throw new Error(t('网关排队响应无效'));

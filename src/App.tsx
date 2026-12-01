@@ -42,6 +42,7 @@ import {
 } from "react";
 import { AppServerClient, type AppServerRequestOptions, type RpcMessage } from "./app-server/client";
 import { HttpOperationPendingError, HttpRpcTransport, RemoteGatewayError, transportUuid, type HttpSyncState } from "./backends/http-transport";
+import { remoteHttpRequestScheduler } from "./backends/http-request-scheduler";
 import {
   buildEditedHistoryInput,
   createHistoricalMessageEditTarget,
@@ -2367,10 +2368,12 @@ function BackendWorkspace({
     ]);
   }
 
-  async function refreshHostedQueue() {
+  async function refreshHostedQueue(background?: AbortSignal) {
     if (queueMutatingRef.current) return;
     const sequence = ++queueRequestSequenceRef.current;
-    const result = await followUpRequest(backend);
+    const result = await (background && backend.gatewayMode === "remote"
+      ? remoteHttpRequestScheduler.run(new URL(backend.baseUrl).origin, "background", background, () => followUpRequest(backend, undefined, fetch, background))
+      : followUpRequest(backend));
     if (sequence === queueRequestSequenceRef.current) {
       applyHostedQueue(result.items);
       if (result.creations) setThreads(current => {
@@ -2412,12 +2415,13 @@ function BackendWorkspace({
 
   useEffect(() => {
     if (connection !== "online" && backend.gatewayMode !== "remote") return;
+    const controller = new AbortController();
     let stopped = false;
     let inFlight = false;
     const refresh = async () => {
       if (stopped || inFlight || !isClientForeground()) return;
       inFlight = true;
-      try { await refreshHostedQueue(); } catch { /* 入队和管理操作会显式报告连接/升级错误。 */ }
+      try { await refreshHostedQueue(controller.signal); } catch { /* 入队和管理操作会显式报告连接/升级错误。 */ }
       finally { inFlight = false; }
     };
     void refresh();
@@ -2426,6 +2430,7 @@ function BackendWorkspace({
     window.addEventListener("online", refresh);
     return () => {
       stopped = true;
+      controller.abort();
       ++queueRequestSequenceRef.current;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);

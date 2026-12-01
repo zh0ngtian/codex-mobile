@@ -275,6 +275,7 @@ class Session {
   items = new Map<string, RpcMessage>();
   pending = new Map<string | number, RpcMessage>();
   private readonly eventReaders = new Set<() => void>();
+  private readonly eventCalls = new Set<SessionCallOptions>();
   private replyTiming?: { trace: RemoteReplyTiming; threadId: string; itemId?: string; tail?: string };
   running = new Set<string>();
   operations = new Map<string, Operation>();
@@ -489,14 +490,25 @@ class Session {
     if (message.method && (this.remote || (message.id == null && !message.method.startsWith('thread/realtime/')))) {
       const epoch = this.epoch; const call: SessionCall = sessionCall();
       this.notificationQueue = this.notificationQueue.then(async () => {
-        const fence = this.remote ? await this.authorization(call) : undefined;
-        const project = async () => {
-          const projected = this.memoryOnly || message.id != null || message.method?.startsWith('thread/realtime/') ? message : await this.webCitations.notification(await this.timestamps.notification(await this.images.notification(message)));
-          if (fence) { fence.assertCurrent(); assertCall(call); assertRemoteOperation(); }
-          if (this.socket === socket && this.epoch === epoch && this.isOpen(socket)) this.receive(projected);
+        if (this.socket !== socket || this.epoch !== epoch || !this.isOpen(socket)) return;
+        const deliver = async (delivery: SessionCall) => {
+          const fence = this.remote ? await this.authorization(delivery) : undefined;
+          const project = async () => {
+            const projected = this.memoryOnly || message.id != null || message.method?.startsWith('thread/realtime/') ? message : await this.webCitations.notification(await this.timestamps.notification(await this.images.notification(message)));
+            if (fence) { fence.assertCurrent(); assertCall(delivery); assertRemoteOperation(); }
+            if (this.socket === socket && this.epoch === epoch && this.isOpen(socket)) this.receive(projected);
+          };
+          if (fence) await withRemoteOperation(() => { assertCall(delivery); fence.assertLive(); }, project);
+          else await project();
         };
-        if (fence) await withRemoteOperation(() => { assertCall(call); fence.assertLive(); }, project);
-        else await project();
+        const waiting = [...this.eventCalls].find(event => !event.signal?.aborted && event.deadline > performance.now());
+        if (!waiting) { await deliver(call); return; }
+        try { await deliver({ ...call, remoteAuthorization: waiting.remoteAuthorization }); }
+        catch (error) {
+          if (!waiting.signal?.aborted) throw error;
+          // 切换网页视图取消一个等待者时，原流仍须按自己的授权处理刚收到的事件。
+          await deliver(call);
+        }
       }).catch(() => { void this.closeSocket(socket).catch(() => {}); });
     } else this.receive(message);
   }
@@ -715,15 +727,18 @@ class Session {
     for (const wake of this.eventReaders) wake();
   }
 
-  waitForEvent(signal?: AbortSignal) {
+  waitForEvent(call: SessionCallOptions) {
+    const { signal } = call;
     return new Promise<void>(resolve => {
       const wake = () => {
         clearTimeout(timer); this.eventReaders.delete(wake);
+        this.eventCalls.delete(call);
         signal?.removeEventListener('abort', wake);
         resolve();
       };
       const timer = setTimeout(wake, 15000); timer.unref();
       this.eventReaders.add(wake);
+      if (call.remoteAuthorization) this.eventCalls.add(call);
       signal?.addEventListener('abort', wake, { once: true });
       if (this.closed || signal?.aborted) wake();
     });
@@ -862,6 +877,12 @@ class Session {
 
   private observeRpcState(request: RpcMessage, response: RpcMessage) {
     if (!this.memoryOnly) this.notifications?.observeRpc(request, response);
+    if (this.remote && !this.memoryOnly && response.error == null && request.method === "thread/start" && request.params?.cwd === null) {
+      const created = response.result as { cwd?: string; thread?: { id: string; cwd?: string; gitInfo?: unknown } } | undefined;
+      if (created?.cwd === '/' && created.thread?.cwd === '/' && created.thread.gitInfo === null) {
+        this.changeHistory.observe({ method: "thread/started", params: { thread: created.thread } }, { defaultRoot: true });
+      }
+    }
     if (response.error != null || ![
       "turn/start", "turn/steer", "turn/interrupt", "turn/stop",
       "thread/resume", "thread/read", "thread/turns/list",
@@ -1563,7 +1584,7 @@ export class HttpSessions {
       await session.restoreReadConnection(call);
       let events = session.events(after, previousEpoch);
       if (wait && previousEpoch === events.epoch && !events.reset && !events.messages.length && !events.requests.length) {
-        await session.waitForEvent(call.signal);
+        await session.waitForEvent(call);
         if (session.closed || !session.ready || !session.open) throw new RemoteSendError('Remote 事件会话已断开', false, undefined, 'network');
         authorize?.();
         events = session.events(after, previousEpoch);

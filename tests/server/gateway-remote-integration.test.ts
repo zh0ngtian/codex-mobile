@@ -66,10 +66,16 @@ it('远程网页可等待同一游标的新事件，等待和交付共用一次�
     endpoint.searchParams.set('epoch', first.epoch);
     endpoint.searchParams.set('wait', '1');
     const proof = vi.spyOn((f.runtime as any).bundle.provider, 'verifyBinding');
+    let waiting: { eventReaders: Set<unknown> } | undefined;
+    const readEvents = HttpSessions.prototype.readEvents;
+    const read = vi.spyOn(HttpSessions.prototype, 'readEvents').mockImplementation(function (this: HttpSessions, ...args) {
+      if (args[4]) waiting = (this as any).sessions.get(args[0]);
+      return readEvents.apply(this, args);
+    });
     try {
       const poll = fetch(endpoint, { signal: controller.signal });
       void poll.catch(() => {});
-      await until(() => proof.mock.calls.length > 0);
+      await until(() => Boolean(waiting?.eventReaders.size));
       const notification = { method: 'item/completed', params: {
         threadId: 'thread', turnId: 'turn', item: { id: 'answer', type: 'agentMessage', text: '新回复' },
       } };
@@ -77,9 +83,9 @@ it('远程网页可等待同一游标的新事件，等待和交付共用一次�
       const response = await poll;
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ epoch: first.epoch, cursor: first.cursor + 1, messages: [notification] });
-      // 事件来自上游自己的授权，前后 HTTP 读取边界只用请求入口的证明。
-      expect(proof).toHaveBeenCalledTimes(2);
-    } finally { proof.mockRestore(); }
+      // 当前同会话的等待请求已授权，收到的事件和这次 HTTP 交付共用其绑定证明。
+      expect(proof).toHaveBeenCalledTimes(1);
+    } finally { read.mockRestore(); proof.mockRestore(); }
   } finally { controller.abort(); await gateway.close(); }
 });
 

@@ -4,7 +4,7 @@ import { isClientForeground } from "../native-ui/foreground";
 import type { RpcMessage } from "../app-server/client";
 import { t } from "../i18n";
 import { isNavigationResume } from "../../server/rpc-replay";
-import { httpRequestScheduler, type HttpRequestPriority } from "./http-request-scheduler";
+import { httpRequestScheduler, remoteHttpRequestScheduler, type HttpRequestPriority } from "./http-request-scheduler";
 
 export interface HttpSyncState { updatedAt: number | null; stale: boolean; gatewayReachable?: true }
 interface Config extends GatewayRoute { id: string }
@@ -88,6 +88,7 @@ export class HttpRpcTransport extends EventTarget {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly controllers = new Set<AbortController>();
   private readonly requestLifetime = new AbortController();
+  private readonly scheduler: typeof httpRequestScheduler;
   private readonly workspaceSettingsKey = Symbol();
   private readonly seenRequests = new Set<string>();
   private readonly answeredRequests = new Set<string>();
@@ -115,6 +116,7 @@ export class HttpRpcTransport extends EventTarget {
   constructor(private readonly config: Config, options: { fetch?: typeof fetch; sessionId?: string } = {}) {
     super();
     this.config = structuredClone(config);
+    this.scheduler = config.gatewayMode === "remote" ? remoteHttpRequestScheduler : httpRequestScheduler;
     this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.sessionId = options.sessionId ?? sessionFor(config);
     this.writesKey = `codex-mobile:http-writes:${transportNamespace(config)}:${this.sessionId}`;
@@ -206,7 +208,7 @@ export class HttpRpcTransport extends EventTarget {
   }
 
   prioritizeWorkspaceSettings() {
-    httpRequestScheduler.promote(new URL(this.config.baseUrl).origin, this.workspaceSettingsKey);
+    this.scheduler.promote(new URL(this.config.baseUrl).origin, this.workspaceSettingsKey);
   }
 
   async send(raw: string, timeoutMs = 10_000, priority: HttpRequestPriority = "foreground", operationKey?: string): Promise<void> {
@@ -219,7 +221,7 @@ export class HttpRpcTransport extends EventTarget {
     const promotionKey = this.config.gatewayMode === "remote" && priority === "background-visible" &&
       (message.method === "model/list" || message.method === "permissionProfile/list" || message.method === "config/read")
       ? this.workspaceSettingsKey : undefined;
-    return httpRequestScheduler.run(new URL(this.config.baseUrl).origin, priority, this.requestLifetime.signal,
+    return this.scheduler.run(new URL(this.config.baseUrl).origin, priority, this.requestLifetime.signal,
       () => {
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error(t('{method} 请求超时', { method: message.method ?? 'HTTP' }));
