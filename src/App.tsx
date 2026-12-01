@@ -536,6 +536,7 @@ function BackendWorkspace({
   const foregroundRecoveryActiveRef = useRef(foregroundRecoveryActive);
   const activeThreadTargetRef = useRef<string | null>(null);
   const openSequenceRef = useRef(0);
+  const failedRemoteThreadDetailRef = useRef<{ client: AppServerClient; threadId: string; sequence: number } | null>(null);
   const scopedPermissionsRef = useRef<{ client: AppServerClient; sequence: number } | null>(null);
   const commentaryRecoveryRef = useRef<{ client: AppServerClient; key: string; promise: Promise<void> } | null>(null);
   const turnDetailsRequestsRef = useRef(new Map<string, {
@@ -1409,6 +1410,7 @@ function BackendWorkspace({
         if (status === "online") setError("");
         if (status === "connecting" || status === "offline") {
           retryWorkspaceBootstrap = undefined;
+          failedRemoteThreadDetailRef.current = null;
           releaseWorkspaceSettingsRef.current?.();
           pendingNewChatSendRef.current?.finish(t("设备尚未连接，请稍后重试"));
           invalidateUploadUsage();
@@ -1461,7 +1463,10 @@ function BackendWorkspace({
             setSyncState({ updatedAt: params.updatedAt ?? null, stale: params.stale === true,
               ...(params.gatewayReachable === true ? { gatewayReachable: true } : {}),
             });
-            if (params.stale !== true) retryWorkspaceBootstrap?.();
+            if (params.stale !== true) {
+              retryWorkspaceBootstrap?.();
+              retryFailedRemoteThreadDetail(client);
+            }
             return;
           }
           const closedSide = message.method === 'thread/closed' ? sidechats.get(String(params.threadId ?? '')) : undefined;
@@ -1558,7 +1563,9 @@ function BackendWorkspace({
             return;
           }
           if (message.method === "mobile/reset") {
-            void reconcileActiveThread(client, () => true, undefined, true).catch(() => undefined);
+            if (!retryFailedRemoteThreadDetail(client)) {
+              void reconcileActiveThread(client, () => true, undefined, true).catch(() => undefined);
+            }
             return;
           }
           if (message.method === "turn/plan/updated") {
@@ -2692,6 +2699,7 @@ function BackendWorkspace({
 
   async function loadThreadDetail(threadId: string, sequence: number) {
     const client = clientRef.current;
+    failedRemoteThreadDetailRef.current = null;
     try {
       if (!client) throw new Error(t("设备尚未连接，请稍后重试"));
       const session = await resumeThreadSession(client, threadId);
@@ -2761,7 +2769,10 @@ function BackendWorkspace({
           .catch(() => undefined);
       }
     } catch (reason) {
-      if (sequence === openSequenceRef.current) {
+      if (sequence === openSequenceRef.current && client === clientRef.current) {
+        if (client && reason instanceof RemoteGatewayError && reason.reason === "upstream-unavailable") {
+          failedRemoteThreadDetailRef.current = { client, threadId, sequence };
+        }
         setBusy(false);
         setSteering(false);
         setConversationLoadState("error");
@@ -2880,6 +2891,15 @@ function BackendWorkspace({
     setConversationLoadState("loading");
     resetOlderTurns();
     void loadThreadDetail(threadId, sequence);
+  }
+
+  function retryFailedRemoteThreadDetail(client: AppServerClient) {
+    const failed = failedRemoteThreadDetailRef.current;
+    if (failed?.client !== client || client !== clientRef.current || client.signal?.aborted ||
+      failed.sequence !== openSequenceRef.current || failed.threadId !== activeThreadTargetRef.current ||
+      failed.threadId !== activeRef.current?.id) return false;
+    retryThreadDetail();
+    return true;
   }
 
   function followUpPreviewText(

@@ -1,4 +1,5 @@
 import { expect, test, type WebSocketRoute } from "@playwright/test";
+import { DESKTOP_PINNED_SECTION_ID } from "../../server/desktop-thread-pins";
 
 for (const scenario of ["reconnect", "overlapping-refresh"] as const) {
   test(`会话最新内容不被旧快照覆盖：${scenario}`, async ({ page }) => {
@@ -22,6 +23,7 @@ for (const scenario of ["reconnect", "overlapping-refresh"] as const) {
       const path = new URL(route.request().url()).pathname;
       if (path === "/api/host") return route.fulfill({ json: { hostId: "refresh-host", displayName: "Test", appServerReady: true, httpPolling: true } });
       if (path === "/api/projects") return route.fulfill({ json: { projects: [thread.cwd], projectlessThreadIds: [] } });
+      if (path === "/api/follow-ups") return route.fulfill({ json: { items: [] } });
       return route.continue();
     });
     await page.routeWebSocket("**/ws**", (socket) => {
@@ -34,7 +36,9 @@ for (const scenario of ["reconnect", "overlapping-refresh"] as const) {
           "model/list": { data: [{ id: "gpt-test", model: "gpt-test", isDefault: true, supportedReasoningEfforts: [], serviceTiers: [] }] },
           "permissionProfile/list": { data: [{ id: ":workspace", allowed: true }] },
           "config/read": { config: { model: "gpt-test", sandbox_mode: "workspace-write" } },
-          "thread/list": { data: [thread], nextCursor: null },
+          "thread/list": { data: message.params?.sectionId ? [{ ...thread, section: { id: DESKTOP_PINNED_SECTION_ID } }] : [thread], nextCursor: null },
+          "threadSection/list": { data: [{ id: DESKTOP_PINNED_SECTION_ID }], nextCursor: null },
+          "mobile/sidebar/summaries": { data: [], nextCursor: null },
           "mobile/turns/details": { data: [] },
         };
         if (message.method === "thread/resume") {
@@ -75,5 +79,104 @@ for (const scenario of ["reconnect", "overlapping-refresh"] as const) {
       await expect(page.getByText("过期回复", { exact: true })).toHaveCount(0);
     }
     await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+  });
+}
+
+for (const newEpoch of [true, false]) {
+  test(`远程恢复事件后自动重新打开加载失败的会话（${newEpoch ? "新代际" : "原代际"}）`, async ({ page }) => {
+    const thread = { id: "remote-recovery-thread", name: "恢复中的远程会话", cwd: "/tmp/recovery", status: { type: "idle" }, turns: [] };
+    const turn = { id: "remote-recovery-turn", status: "completed", items: [
+      { id: "question", type: "userMessage", text: "恢复前的问题" },
+      { id: "answer", type: "agentMessage", phase: "final_answer", text: "自动恢复后的会话正文" },
+    ] };
+    const initialEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const restoredEpoch = newEpoch ? "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" : initialEpoch;
+    const hostId = "recovery-gateway";
+    const remoteTarget = {
+      name: "个人",
+      online: true,
+      busy: false,
+      isGatewayHost: true,
+      reference: { mode: "remote", gatewayId: hostId, account: { accountId: "account", accountUserId: "user" },
+        target: { environmentId: "environment", installationId: "installation" } },
+    };
+    const resumes: string[] = [];
+    const writes: string[] = [];
+    let releaseOutage!: () => void;
+    const outage = new Promise<void>(resolve => { releaseOutage = resolve; });
+    let releaseRecovery!: () => void;
+    const recovery = new Promise<void>(resolve => { releaseRecovery = resolve; });
+    let reportedOutage = false;
+    let recovered = false;
+    await page.addInitScript(({ hostId, remoteTarget }) => {
+      localStorage.setItem("codex-mobile:language", "zh-CN");
+      localStorage.setItem("codex-mobile:collapsed-projects", "[]");
+      localStorage.setItem("codex-mobile.backend-registry.v1", JSON.stringify({
+        version: 1, selectedBackendId: "all", backends: [{
+          id: "remote", hostId, name: "网关", baseUrl: location.origin, token: "", enabled: true, order: 0,
+          gatewayMode: "remote", gatewayQueue: true, remoteTargets: [remoteTarget],
+        }],
+      }));
+    }, { hostId, remoteTarget });
+    await page.route("**/api/**", async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/host") return route.fulfill({ json: {
+        hostId, appServerReady: true, httpPolling: true, followUpQueue: true,
+        remote: { version: 1, supported: true, configured: true, authorized: true, paired: true,
+          temporarilyOffline: false, state: "online", targets: [remoteTarget] },
+      } });
+      if (url.pathname === "/api/projects") return route.fulfill({ json: { projects: [thread.cwd], projectlessThreadIds: [] } });
+      if (url.pathname === "/api/events") {
+        if (url.searchParams.get("epoch") === initialEpoch) {
+          if (!reportedOutage) {
+            await outage;
+            reportedOutage = true;
+            return route.fulfill({ status: 503, json: { error: { code: "rpc-unavailable" } } });
+          }
+          await recovery;
+        }
+        return route.fulfill({ json: { epoch: recovered ? restoredEpoch : initialEpoch, cursor: 0,
+          messages: [], requests: [], active: !recovered, updatedAt: Date.now(), reset: false } });
+      }
+      if (url.pathname !== "/api/rpc") return route.fulfill({ json: { items: [] } });
+      const { message } = route.request().postDataJSON();
+      if (message.method === "thread/resume") {
+        expect(url.searchParams.get("mode")).toBe("remote");
+        resumes.push(message.params.threadId);
+        if (!recovered) return route.fulfill({ status: 503, json: { error: { code: "remote-upstream-unavailable" } } });
+      }
+      if (message.method === "thread/start" || message.method === "turn/start") writes.push(message.method);
+      const emptyPage = { data: [], nextCursor: null };
+      const results: Record<string, unknown> = {
+        initialize: { gateway: { directRequests: true, eventLongPolling: true } },
+        "thread/list": message.params?.sectionId ? emptyPage : { data: [thread], nextCursor: null },
+        "threadSection/list": { data: [{ id: DESKTOP_PINNED_SECTION_ID }], nextCursor: null },
+        "mobile/sidebar/summaries": emptyPage,
+        "thread/resume": { thread, initialTurnsPage: { data: [turn], nextCursor: null }, model: "gpt-test" },
+        "thread/turns/list": { data: [turn], nextCursor: null },
+        "mobile/turns/details": { data: [turn], nextCursor: null },
+        "permissionProfile/list": emptyPage,
+      };
+      return route.fulfill({ json: { id: message.id, result: results[message.method] ?? {} } });
+    });
+
+    await page.goto("/");
+    const row = page.getByRole("button", { name: /恢复中的远程会话/ }).first();
+    await expect(row).toBeVisible();
+    const unavailable = page.waitForResponse(response => new URL(response.url()).pathname === "/api/events" && response.status() === 503);
+    releaseOutage();
+    await unavailable;
+    await row.click();
+    await expect(page.getByText("无法加载会话", { exact: true })).toBeVisible();
+    expect(resumes).toEqual([thread.id]);
+
+    const restored = page.waitForResponse(response => new URL(response.url()).pathname === "/api/events" && response.ok());
+    recovered = true;
+    releaseRecovery();
+    await restored;
+    await expect(page.getByText("自动恢复后的会话正文", { exact: true })).toBeVisible();
+    await expect(page.getByText("无法加载会话", { exact: true })).toHaveCount(0);
+    expect(resumes).toEqual([thread.id, thread.id]);
+    expect(writes).toEqual([]);
   });
 }
