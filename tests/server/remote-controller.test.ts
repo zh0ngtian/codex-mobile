@@ -189,16 +189,21 @@ it('普通监控网络故障保留原绑定自动恢复；目录遗漏/重装不
   f.setTargets([target(), target('remote-env', 'remote-install')]); await f.controller.refreshTargets(); const raw = f.controller.createRawStream(remote); await raw.close();
 });
 
-it('设备目录暂时不可用后沿用已连接的 Relay，恢复时只核验一次本机状态和实际绑定', async () => {
-  const f = await fixture({ monitorIntervalMs: 200 });
+it('设备目录暂时不可用后等待 1 秒复查，沿用 Relay 并且只核验一次本机状态和实际绑定', async () => {
+  const f = await fixture({ monitorIntervalMs: undefined });
+  const timers = vi.spyOn(globalThis, 'setTimeout');
+  cleanup.push(() => timers.mockRestore());
   await f.controller.start();
   await until(() => f.controller.state === 'online');
+  expect(timers).toHaveBeenCalledWith(expect.any(Function), 5000);
   await f.controller.acceptTarget(remote);
   const relay = f.connections[0]!;
+  timers.mockClear();
   f.setFetch(async () => new Response(null, { status: 503 }));
   await expect(f.controller.refreshTargets()).rejects.toMatchObject({ code: 'unavailable' });
   expect(f.controller.state).toBe('offline');
   expect(relay.readyState).toBe(1);
+  expect(timers).toHaveBeenCalledWith(expect.any(Function), 1000);
 
   const firstMethod = f.methods.length;
   const firstBindingCheck = f.bindingChecks();
@@ -211,7 +216,8 @@ it('设备目录暂时不可用后沿用已连接的 Relay，恢复时只核验�
   f.setFetch(async () => new Response(JSON.stringify({
     items: [target(), target(remote.environmentId, remote.installationId)], cursor: null,
   })));
-  await until(() => f.controller.state === 'online');
+  await until(() => f.controller.state === 'online', 3000);
+  expect(timers).toHaveBeenCalledWith(expect.any(Function), 5000);
   expect(await recovered).toEqual({ methods: ['account/read', 'remoteControl/status/read'], bindingChecks: 1 });
   expect(f.connections).toEqual([relay]);
   const sessions = await Promise.all([local, remote].map(device => f.controller.createManagementSession(device)));

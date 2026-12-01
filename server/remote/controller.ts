@@ -273,7 +273,8 @@ export class RemoteController extends EventEmitter<ControllerEvents> {
   private schedule(): void {
     clearTimeout(this.timer); this.timer = undefined;
     if (this.state === 'closed' || this.mustResume || !this.started) return;
-    this.timer = setTimeout(() => { this.timer = undefined; void this.monitor(); }, this.recheckRequested ? 0 : this.interval); this.timer.unref();
+    const interval = this.state === 'offline' && !this.healthy ? Math.min(this.interval, 1000) : this.interval;
+    this.timer = setTimeout(() => { this.timer = undefined; void this.monitor(); }, this.recheckRequested ? 0 : interval); this.timer.unref();
   }
   private beginCheck(epoch: number, resume = false): Promise<void> {
     if (this.checking && this.checkingEpoch === epoch) return this.checking;
