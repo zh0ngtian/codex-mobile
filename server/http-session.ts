@@ -49,7 +49,12 @@ export interface HttpSessionRemoteOptions {
   sidechatReplay: Required<Pick<SidechatReplayOptions, 'files' | 'resolveReference'>>;
   isAvailable?: () => boolean;
 }
-export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRequestAuthorization }
+export interface RemoteReplyTiming {
+  marker: string;
+  method?: string;
+  data: { receivedAt: number; sentAt?: number; returnedAt?: number; historyMs?: number; replyArrivedAt?: number };
+}
+export interface SessionCallOptions { deadline: number; signal?: AbortSignal; remoteAuthorization?: RemoteRequestAuthorization; timing?: RemoteReplyTiming }
 /** 仅可信scheduler传入；attemptId沿用本次ledger claim token，不能由HTTP参数构造。 */
 export interface SessionDispatchAttempt { sessionId: string; requestId: string; attemptId: string }
 export type SessionDispatchResult = Readonly<
@@ -270,6 +275,7 @@ class Session {
   items = new Map<string, RpcMessage>();
   pending = new Map<string | number, RpcMessage>();
   private readonly eventReaders = new Set<() => void>();
+  private replyTiming?: { trace: RemoteReplyTiming; threadId: string; itemId?: string; tail?: string };
   running = new Set<string>();
   operations = new Map<string, Operation>();
   waiting = new Map<string | number, Waiting>();
@@ -414,6 +420,7 @@ class Session {
     this.hostedObserver?.();
     this.ready = false; this.initialized = undefined; this.initializing = undefined;
     this.sentInitialized = false; this.sendingInitialized = undefined;
+    this.replyTiming = undefined;
     this.epoch = randomUUID(); if (this.memoryOnly) this.operations.clear(); this.pending.clear(); this.running.clear(); this.history = []; this.historyBytes = 0;
     this.snapshots.clear(); this.snapshotBytes = 0; this.snapshotPages.clear(); this.frozenSnapshots.clear(); this.frozenBytes = 0; this.items.clear();
     this.wakeEventReaders();
@@ -478,6 +485,7 @@ class Session {
   }
   private onMessage(message: RpcMessage, socket: SessionSocket) {
     if (this.socket !== socket || !this.isOpen(socket)) return;
+    if (this.replyTiming && message.method) this.observeReplyTiming(message, this.replyTiming);
     if (message.method && (this.remote || (message.id == null && !message.method.startsWith('thread/realtime/')))) {
       const epoch = this.epoch; const call: SessionCall = sessionCall();
       this.notificationQueue = this.notificationQueue.then(async () => {
@@ -492,6 +500,31 @@ class Session {
       }).catch(() => { void this.closeSocket(socket).catch(() => {}); });
     } else this.receive(message);
   }
+
+  private observeReplyTiming(message: RpcMessage, reply: NonNullable<Session['replyTiming']>) {
+    const now = performance.timeOrigin + performance.now();
+    const { trace } = reply;
+    if (now - trace.data.receivedAt > 120_000) { this.replyTiming = undefined; return; }
+    if (trace.data.replyArrivedAt !== undefined || message.params?.threadId !== reply.threadId) return;
+    const params = message.params!;
+    if (message.method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+      const text = (reply.itemId === params.itemId ? reply.tail ?? '' : '') + params.delta;
+      if (text.includes(trace.marker)) trace.data.replyArrivedAt = now;
+      reply.itemId = params.itemId;
+      reply.tail = text.slice(1 - trace.marker.length);
+    } else if ((message.method === 'item/started' || message.method === 'item/completed') &&
+      params.item?.type === 'agentMessage' && typeof params.item.text === 'string' && params.item.text.includes(trace.marker)) {
+      trace.data.replyArrivedAt = now;
+    }
+  }
+
+  copyReplyTiming(timing?: RemoteReplyTiming) {
+    const trace = this.replyTiming?.trace;
+    if (timing && trace?.marker === timing.marker && performance.timeOrigin + performance.now() - trace.data.receivedAt <= 120_000) {
+      timing.data.replyArrivedAt = trace.data.replyArrivedAt;
+    }
+  }
+
   async connect(call: SessionCall = sessionCall()) {
     if (this.closed) throw new HttpError(503, 'Session closed');
     if (this.isOpen(this.socket)) return;
@@ -800,13 +833,27 @@ class Session {
   private async exchange(message: RpcMessage, socket = this.socket, call: SessionCall = sessionCall()): Promise<RpcMessage> {
     if (!socket || this.socket !== socket || !this.isOpen(socket)) throw new HttpError(503, 'App-server unavailable');
     if (message.id == null) { await this.send(message, socket, call); return {}; }
+    const timing = call.timing?.method === message.method ? call.timing : undefined;
+    const onSubmitted = call.onSubmitted;
+    if (timing) call = { ...call, onSubmitted: () => {
+      if (timing.data.sentAt === undefined) {
+        timing.data.sentAt = performance.timeOrigin + performance.now();
+        if ((message.method === 'turn/start' || message.method === 'turn/steer') && typeof message.params?.threadId === 'string') {
+          this.replyTiming = { trace: timing, threadId: message.params.threadId };
+        }
+      }
+      onSubmitted?.();
+    } };
     const id = randomUUID();
     return new Promise<RpcMessage>((resolve, reject) => {
       const timeout = setTimeout(() => { this.waiting.delete(id); reject(uncertain()); }, Math.max(0, call.deadline - performance.now()));
       const abort = () => { this.waiting.delete(id); clearTimeout(timeout); reject(uncertain()); };
       call.signal?.addEventListener('abort', abort, { once: true });
       const done = () => { clearTimeout(timeout); call.signal?.removeEventListener('abort', abort); };
-      this.waiting.set(id, { resolve: response => { done(); resolve({ ...response, id: message.id }); }, reject: error => { done(); reject(error); } });
+      this.waiting.set(id, { resolve: response => {
+        if (timing) timing.data.returnedAt = performance.timeOrigin + performance.now();
+        done(); resolve({ ...response, id: message.id });
+      }, reject: error => { done(); reject(error); } });
       void this.send({ ...message, id }, socket, call).catch(error => {
         const waiter = this.waiting.get(id); this.waiting.delete(id); waiter?.reject(error);
       });
@@ -921,7 +968,9 @@ class Session {
           result = { id: message.id, result: null };
         } else {
           if (!this.memoryOnly && message.method === "turn/start" && typeof message.params?.threadId === "string") {
+            const historyStarted = call.timing ? performance.now() : undefined;
             await this.changeHistory.beforeStart(message.params.threadId, message.params.cwd).catch(() => {});
+            if (call.timing && historyStarted !== undefined) call.timing.data.historyMs = performance.now() - historyStarted;
             if (this.socket !== submittedSocket || this.epoch !== submittedEpoch || !this.isOpen(submittedSocket)) {
               await this.changeHistory.cancelStart(message.params.threadId);
               throw new HttpError(503, "App-server changed before operation could be submitted");
@@ -1512,12 +1561,15 @@ export class HttpSessions {
       const session = this.session(sessionId, authorize);
       if (!this.options.remote) return session.events(after, previousEpoch);
       await session.restoreReadConnection(call);
-      const events = session.events(after, previousEpoch);
-      if (!wait || previousEpoch !== events.epoch || events.reset || events.messages.length || events.requests.length) return events;
-      await session.waitForEvent(call.signal);
-      if (session.closed || !session.ready || !session.open) throw new RemoteSendError('Remote 事件会话已断开', false, undefined, 'network');
-      authorize?.();
-      return session.events(after, previousEpoch);
+      let events = session.events(after, previousEpoch);
+      if (wait && previousEpoch === events.epoch && !events.reset && !events.messages.length && !events.requests.length) {
+        await session.waitForEvent(call.signal);
+        if (session.closed || !session.ready || !session.open) throw new RemoteSendError('Remote 事件会话已断开', false, undefined, 'network');
+        authorize?.();
+        events = session.events(after, previousEpoch);
+      }
+      if (call.timing) session.copyReplyTiming(call.timing);
+      return events;
     });
     authorization?.(); assertCall(call); assertRemoteOperation(); return result;
   }

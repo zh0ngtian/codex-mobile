@@ -5,10 +5,11 @@ import { TargetResolutionError, TargetResolver, type RemoteTargetReference } fro
 import { OperationScheduler } from './operation-scheduler.js';
 import { OperationQueueError, type OperationContext } from './operation-queue.js';
 import { RemoteSendError } from './remote/relay.js';
-import { HttpError, HttpSessions, UNCERTAIN_RPC, isReadOnlyRpc, readRpcEnvelope, HOSTED_SESSION_ID, type PublicRpcEnvelope, type RpcMessage, type SessionCallOptions } from './http-session.js';
+import { HttpError, HttpSessions, UNCERTAIN_RPC, isReadOnlyRpc, readRpcEnvelope, HOSTED_SESSION_ID, type PublicRpcEnvelope, type RpcMessage, type SessionCallOptions, type RemoteReplyTiming } from './http-session.js';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const SIDECHAT = 'c0dec000-0000-4000-8000-000000000002';
+const TIMING_METHODS = new Set(['model/list', 'permissionProfile/list', 'config/read', 'thread/start', 'turn/start', 'turn/steer']);
 function reject(status: number, message: string): never { throw Object.assign(new Error(message), { status }); }
 
 export function remoteUpstreamUnavailable(error: unknown, readOnly = false): boolean {
@@ -31,7 +32,7 @@ export function publicRemoteRpcError(error: unknown, readOnly: boolean) {
 /** 公共 RPC 复用 Session/WAL；历史账本只供原 UUID 对账，现行请求不离线入队。 */
 export class GatewayRpc {
   private readonly sessions = new Map<string, HttpSessions>();
-  constructor(private resolver: TargetResolver, private scheduler: OperationScheduler) {}
+  constructor(private resolver: TargetResolver, private scheduler: OperationScheduler, private localTiming = false) {}
   async hosted(context: OperationContext, id: string, message: import('./http-session.js').RpcMessage, call: SessionCallOptions, queryOnly = false) {
     if (!UUID.test(id)) reject(400, '请求 UUID 无效');
     if (this.scheduler.directRequests && !queryOnly && !this.scheduler.hasLegacyOperation(id)) return { status: 200, body: await this.scheduler.directHosted(context, message, id, call) };
@@ -112,7 +113,8 @@ export class GatewayRpc {
     reject(503, '请求已受理，请查询原 UUID');
   }
   async handle(request: IncomingMessage, response: ServerResponse, url: URL, reference?: RemoteTargetReference): Promise<void> {
-    const controller = new AbortController(); const call = { deadline: performance.now() + 60000, signal: controller.signal };
+    const enteredAt = performance.now();
+    const controller = new AbortController(); const call = { deadline: enteredAt + 60000, signal: controller.signal };
     const abort = () => controller.abort(); const closed = () => { if (!response.writableFinished) abort(); };
     request.once('aborted', abort); response.once('close', closed);
     const timeout = setTimeout(abort, 60000); timeout.unref();
@@ -126,6 +128,14 @@ export class GatewayRpc {
       const directEnvelope = reference && rpcPost && this.scheduler.directRequests ? await readRpcEnvelope(request) : undefined;
       const directRpc = directEnvelope && !['initialize', 'initialized'].includes(directEnvelope.message.method ?? '') &&
         (isReadOnlyRpc(directEnvelope.message) || !this.scheduler.hasLegacyOperation(directEnvelope.requestId));
+      const marker = request.headers['x-codex-timing-marker'];
+      const method = directEnvelope?.message.method;
+      const peer = request.socket.remoteAddress;
+      // 外层已校验网关口令，且只对本机直连的验收请求返回时刻。
+      const timing: RemoteReplyTiming | undefined = this.localTiming && reference && peer && peer === request.socket.localAddress &&
+        typeof marker === 'string' && /^CDXTIMING-[A-Z0-9-]{8,48}$/.test(marker) &&
+        (eventGet || (directRpc && method && TIMING_METHODS.has(method)))
+        ? { marker, method, data: { receivedAt: performance.timeOrigin + enteredAt } } : undefined;
       const remoteAuthorization = reference && (directRpc || eventGet)
         ? await this.resolver.authorizeRemoteRequest(reference, call.signal) : undefined;
       const context = remoteAuthorization?.context ?? await this.resolver.operationContext(reference, call.signal);
@@ -151,13 +161,13 @@ export class GatewayRpc {
       } else if (rpcPost) {
         const envelope = directEnvelope ?? await readRpcEnvelope(request);
         readOnly = isReadOnlyRpc(envelope.message) || ['initialize', 'initialized'].includes(envelope.message.method ?? '');
-        const result = await this.dispatch(context, sessionId, envelope, { ...call, remoteAuthorization }); status = result.status; value = result.body;
+        const result = await this.dispatch(context, sessionId, envelope, { ...call, remoteAuthorization, timing }); status = result.status; value = result.body;
       } else if (eventGet) {
         const previousEpoch = context.mode === 'remote' ? url.searchParams.get('epoch') ?? undefined : undefined;
         if (previousEpoch !== undefined && !UUID.test(previousEpoch)) reject(400, '事件会话代际无效');
         const wait = context.mode === 'remote' && url.searchParams.get('wait') === '1';
         value = await this.scheduler.events(context, sessionId, Number(url.searchParams.get('after') ?? '0'),
-          { ...call, remoteAuthorization }, previousEpoch, wait);
+          { ...call, remoteAuthorization, timing }, previousEpoch, wait);
       } else if (url.pathname === '/api/operations' && request.method === 'GET') {
         const id = url.searchParams.get('requestId') ?? ''; if (!UUID.test(id)) reject(400, '请求 UUID 无效');
         const sessions = this.sessions.get(JSON.stringify(context));
@@ -174,6 +184,9 @@ export class GatewayRpc {
       } else reject(405, '不支持的请求方法');
       const fence = remoteAuthorization?.assertCurrent ?? await this.resolver.authorizeOperation(context, 'read', call.signal);
       const body = JSON.stringify(value); fence(); controller.signal.throwIfAborted();
+      if (timing && (timing.data.sentAt !== undefined || timing.data.replyArrivedAt !== undefined)) {
+        response.setHeader('x-codex-remote-timing', JSON.stringify(timing.data));
+      }
       response.statusCode = status; response.end(body);
     } catch (error) {
       if (!response.headersSent && !response.destroyed) {
