@@ -10,7 +10,7 @@ import { assertRemoteOperation, captureRemoteOperation, runRemoteCleanup, withRe
 import type { RpcMessage as RemoteRpcMessage } from './remote/envelope.js';
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink, stat } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { join, dirname, posix } from "node:path";
 import { homedir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import WebSocket from "ws";
@@ -896,8 +896,11 @@ class Session {
     if (!this.memoryOnly) this.notifications?.observeRpc(request, response);
     if (this.remote && !this.memoryOnly && response.error == null && request.method === "thread/start" && request.params?.cwd === null) {
       const created = response.result as { cwd?: string; thread?: { id: string; cwd?: string; gitInfo?: unknown } } | undefined;
-      if (created?.cwd === '/' && created.thread?.cwd === '/' && created.thread.gitInfo === null) {
-        this.changeHistory.observe({ method: "thread/started", params: { thread: created.thread } }, { defaultRoot: true });
+      const { codexHome } = (this.initialized?.result ?? {}) as { codexHome?: unknown };
+      const cwd = created?.cwd;
+      const daemonDefault = typeof codexHome === 'string' && posix.isAbsolute(codexHome) && cwd === posix.join(codexHome, 'app-server-daemon');
+      if ((cwd === '/' || daemonDefault) && created?.thread?.cwd === cwd && created?.thread?.gitInfo === null) {
+        this.changeHistory.observe({ method: "thread/started", params: { thread: created.thread } }, { defaultWorkspace: true });
       }
     }
     if (response.error != null || ![

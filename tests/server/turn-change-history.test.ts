@@ -50,7 +50,7 @@ describe.each(["Local", "Remote"])("回合 Git 改动统计 %s", mode => {
     const rollouts = contexts.get(home)!.rollouts;
     const locate = vi.spyOn(rollouts, "begin");
     const command = vi.spyOn(contexts.get(home)!.target.commands, "execute");
-    service.observe({ method: "thread/started", params: { thread: { id: threadId, cwd: "/", gitInfo: null } } }, { defaultRoot: true });
+    service.observe({ method: "thread/started", params: { thread: { id: threadId, cwd: "/", gitInfo: null } } }, { defaultWorkspace: true });
     await service.beforeStart(threadId);
     expect(locate).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();

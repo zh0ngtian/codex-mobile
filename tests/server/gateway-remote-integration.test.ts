@@ -6,6 +6,7 @@ import { OperationQueue } from '../../server/operation-queue.js';
 import { OperationScheduler } from '../../server/operation-scheduler.js';
 import { GatewayRemoteServices } from '../../server/gateway-remote-services.js';
 import { HOSTED_SESSION_ID, HttpSessions } from '../../server/http-session.js';
+import { TurnChangeHistory } from '../../server/turn-change-history.js';
 import { rpcSignatureInput } from '../../server/rpc-replay.js';
 import { canonical } from '../../server/follow-ups.js';
 import { until } from './remote-session-fixture.js';
@@ -45,6 +46,31 @@ it('已连接远程会话的设置读取和创建对话各只获取一次完整�
       expect(proof).toHaveBeenCalledTimes(1);
     } finally { proof.mockRestore(); }
   } finally { await gateway.close(); }
+});
+
+it('无项目创建回执确认使用目标 app-server-daemon 默认目录后沿用实时差异统计', async () => {
+  const projectlessId = randomUUID();
+  const explicitId = randomUUID();
+  let directory = '';
+  const f = await gatewayRemote(message => message.method === 'thread/start' ? {
+    cwd: directory, thread: { id: message.params.cwd === null ? projectlessId : explicitId, cwd: directory, gitInfo: null },
+  } : undefined);
+  directory = join(f.targetHome, 'app-server-daemon');
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
+  const observe = vi.spyOn(TurnChangeHistory.prototype, 'observe');
+  try {
+    expect((await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name: 'daemon-default-test', version: '1' } } })).status).toBe(200);
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    for (const [cwd, id] of [[null, projectlessId], [directory, explicitId]]) {
+      const create = await rpc({ id: 2, method: 'thread/start', params: { cwd } });
+      expect(await create.json()).toMatchObject({ result: { thread: { id } } });
+    }
+    expect(observe.mock.calls.filter(call => call[1]?.defaultWorkspace).map(call => call[0].params?.thread.id)).toEqual([projectlessId]);
+  } finally { observe.mockRestore(); await gateway.close(); }
 });
 
 it('远程网页在一次授权等待中收齐已就绪的连续事件', async () => {
