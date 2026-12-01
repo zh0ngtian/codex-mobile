@@ -255,10 +255,14 @@ export class RemoteController extends EventEmitter<ControllerEvents> {
   }
   private async check(epoch: number, resume = false): Promise<void> {
     await this.load(epoch); if (this.mustResume && !resume) { this.setState('paused', this.reason ?? 'auth-required'); return; }
-    const proof = await this.proof(epoch); const targets = await this.external(epoch, () => this.catalog.refresh());
+    const recoveringWithLiveRelay = !resume && this.state === 'offline' && this.relay?.state === 'online' &&
+      this.catalog.currentBinding !== undefined;
+    // 已绑定的目录会核对原账号和登记，恢复放行前完整复核一次实际身份及本机状态。
+    const initialProof = recoveringWithLiveRelay ? undefined : await this.proof(epoch);
+    const targets = await this.external(epoch, () => this.catalog.refresh());
     this.reconcileStreams(targets);
-    const verified = await this.proof(epoch);
-    if (!same(proof, verified)) throw new RemoteControllerError('local-identity-changed');
+    const proof = await this.proof(epoch);
+    if (initialProof && !same(initialProof, proof)) throw new RemoteControllerError('local-identity-changed');
     this.assert(epoch);
     const local = targets.find(value => value.env_id === proof.local.environmentId && value.installation_id === proof.local.installationId);
     if (!this.record && !local) { this.setState('pairing-required'); return; }

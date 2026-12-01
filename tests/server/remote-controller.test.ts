@@ -189,6 +189,39 @@ it('普通监控网络故障保留原绑定自动恢复；目录遗漏/重装不
   f.setTargets([target(), target('remote-env', 'remote-install')]); await f.controller.refreshTargets(); const raw = f.controller.createRawStream(remote); await raw.close();
 });
 
+it('设备目录暂时不可用后沿用已连接的 Relay，恢复时只核验一次本机状态和实际绑定', async () => {
+  const f = await fixture({ monitorIntervalMs: 200 });
+  await f.controller.start();
+  await until(() => f.controller.state === 'online');
+  await f.controller.acceptTarget(remote);
+  const relay = f.connections[0]!;
+  f.setFetch(async () => new Response(null, { status: 503 }));
+  await expect(f.controller.refreshTargets()).rejects.toMatchObject({ code: 'unavailable' });
+  expect(f.controller.state).toBe('offline');
+  expect(relay.readyState).toBe(1);
+
+  const firstMethod = f.methods.length;
+  const firstBindingCheck = f.bindingChecks();
+  const recovered = new Promise<{ methods: string[]; bindingChecks: number }>(resolve => {
+    f.controller.once('state', () => resolve({
+      methods: f.methods.slice(firstMethod).map(call => call.method),
+      bindingChecks: f.bindingChecks() - firstBindingCheck,
+    }));
+  });
+  f.setFetch(async () => new Response(JSON.stringify({
+    items: [target(), target(remote.environmentId, remote.installationId)], cursor: null,
+  })));
+  await until(() => f.controller.state === 'online');
+  expect(await recovered).toEqual({ methods: ['account/read', 'remoteControl/status/read'], bindingChecks: 1 });
+  expect(f.connections).toEqual([relay]);
+  const sessions = await Promise.all([local, remote].map(device => f.controller.createManagementSession(device)));
+  try {
+    expect(await Promise.all(sessions.map(session => session.call('model/list')))).toEqual([{ ok: true }, { ok: true }]);
+  } finally {
+    for (const session of sessions) session.close();
+  }
+});
+
 it('account/updated同模式也重查身份，status/changed触发本机证明复核；close清理监听器与监控', async () => {
   const f = await fixture({ monitorIntervalMs: 10000 }); await f.controller.start(); await until(() => f.controller.state === 'online'); const before = f.reads();
   f.setAuth({ accountId: 'other' }); f.canonicals[0]!.emit('notification', { method: 'account/updated', params: { authMode: 'chatgpt' } }); await until(() => f.controller.state === 'auth-required'); expect(f.reads()).toBeGreaterThan(before);
