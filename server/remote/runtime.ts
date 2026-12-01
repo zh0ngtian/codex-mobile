@@ -104,6 +104,7 @@ export interface RemoteRuntimeTargetBinding {
   readonly assertCurrent: (target: RemoteTargetIdentity, execute?: boolean) => void;
   /** 无FS的物理发送guard；真实资源/分片边界仍须先完成其既有归属证明。 */
   readonly assertLive: (target: RemoteTargetIdentity, execute?: boolean) => void;
+  readonly createRawStream: (target: RemoteTargetIdentity) => RemoteStream;
 }
 interface Active {
   snapshot: RemoteActiveIdentity;
@@ -648,6 +649,10 @@ export class RemoteRuntime extends EventEmitter<{
       };
       return Object.freeze({
         assertCurrent, assertLive, assertScope,
+        createRawStream: (target: RemoteTargetIdentity) => {
+          assertCurrent(target, true);
+          return this.openRawStream(target, true);
+        },
         generation: active.snapshot.generation,
         managed: Object.freeze(remoteManaged(binding.managed)),
         local: Object.freeze(remoteTuple(binding.local)),
@@ -1059,7 +1064,10 @@ export class RemoteRuntime extends EventEmitter<{
     return { target, bundle: this.bundle, active: this.active };
   }
   createRawStream(value: RemoteTargetIdentity): RemoteStream {
-    const { target, bundle } = this.executable(value);
+    return this.openRawStream(value, false);
+  }
+  private openRawStream(value: RemoteTargetIdentity, concurrentRead: boolean): RemoteStream {
+    const { target, bundle } = this.executable(value, concurrentRead);
     try {
       return bundle.controller.createRawStream(target);
     } catch {

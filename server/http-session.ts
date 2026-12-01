@@ -549,8 +549,12 @@ class Session {
       let stream: RemoteStream | undefined;
       try {
         await withRemoteOperation(() => { assertCall(call); fence.assertLive(); }, async () => {
-          stream = await this.remote!.target.createRawStream(call.signal);
-          await this.remote!.target.assertCurrent(call.signal);
+          if (call.remoteAuthorization) {
+            stream = call.remoteAuthorization.createRawStream();
+          } else {
+            stream = await this.remote!.target.createRawStream(call.signal);
+            await this.remote!.target.assertCurrent(call.signal);
+          }
           fence.assertCurrent(); assertCall(call);
           if (this.closed) throw new HttpError(503, 'Session closed');
           this.socket = stream;
@@ -1525,7 +1529,7 @@ export class HttpSessions {
   async dispatchRpc(attempt: SessionDispatchAttempt, message: RpcMessage, call: SessionCallOptions = sessionCall(), epoch?: string): Promise<SessionDispatchResult> {
     const originalAttempt = { ...attempt }; const binding = canonical(originalAttempt); const invocation = {}; const namespace = this.dispatchNamespace();
     this.dispatchAttempts.set(attempt, invocation);
-    const originalCall: SessionCall = { deadline: call.deadline, signal: call.signal, guardLocalSend: true };
+    const originalCall: SessionCall = { deadline: call.deadline, signal: call.signal, remoteAuthorization: call.remoteAuthorization, guardLocalSend: true };
     const dispatch = { neverSent: false }; let session: Session | undefined; let originalEpoch: string | undefined;
     let executionAuthorization: (() => void) | undefined; let proofAuthorization: (() => void) | undefined;
     const check = (response = true) => {

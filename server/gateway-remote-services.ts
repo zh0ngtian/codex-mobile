@@ -15,6 +15,7 @@ import { TitleSummaries } from './title-summaries.js';
 import { readCodexProjectState, RemoteProjectReadError } from './codex-projects.js';
 import { runRemoteCleanup, withIndependentRemoteOperation } from './remote/operation-guard.js';
 import type { HttpSessionRemoteOptions } from './http-session.js';
+import type { OperationAuthorizationFence } from './operation-queue.js';
 
 /** 一个已证明目标的实际消费者；只创建逻辑管理流，物理 Relay 仍由现有 Runtime 持有。 */
 export class GatewayRemoteServices {
@@ -64,15 +65,21 @@ export class GatewayRemoteServices {
     }
   }
   private assertOpen(): void { if (this.closed) throw new Error('目标消费者已关闭'); }
-  async projectState(signal?: AbortSignal) {
-    this.assertOpen(); await this.target.assertCurrent(signal); signal?.throwIfAborted();
+  async projectState(signal?: AbortSignal, assertAuthorized?: OperationAuthorizationFence) {
+    this.assertOpen();
+    if (assertAuthorized) assertAuthorized();
+    else await this.target.assertCurrent(signal);
+    signal?.throwIfAborted();
     if (Date.now() - this.projectSnapshotAt >= 86400000) this.projectSnapshot = undefined;
     if (!this.projectRefresh) {
       const work = withIndependentRemoteOperation(() => this.assertOpen(), async () => {
         const start = performance.now();
         try {
+          assertAuthorized?.();
           const result = await readCodexProjectState('', { session: this.session, commands: this.commands, signal: this.lifetime.signal });
-          await this.target.assertCurrent(this.lifetime.signal); this.assertOpen();
+          if (assertAuthorized) assertAuthorized();
+          else await this.target.assertCurrent(this.lifetime.signal);
+          this.assertOpen();
           this.projectSnapshot = structuredClone(result); this.projectSnapshotAt = Date.now();
         } catch (error) {
           if (!this.lifetime.signal.aborted) {
@@ -90,7 +97,9 @@ export class GatewayRemoteServices {
       void work.finally(() => { if (this.projectRefresh === work) this.projectRefresh = undefined; }).catch(() => {});
     }
     if (!this.projectSnapshot) await this.projectRefresh;
-    await this.target.assertCurrent(signal); this.assertOpen(); signal?.throwIfAborted();
+    if (assertAuthorized) assertAuthorized();
+    else await this.target.assertCurrent(signal);
+    this.assertOpen(); signal?.throwIfAborted();
     return structuredClone(this.projectSnapshot!);
   }
   async uploadPath(id: string, extension: string, signal?: AbortSignal): Promise<string> {

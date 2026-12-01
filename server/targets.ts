@@ -5,6 +5,7 @@ import type { GatewayIdentity } from './gateway-identity.js';
 import { RemoteRuntime, RemoteRuntimeError, type RemoteRuntimeTargetBinding } from './remote/runtime.js';
 import { remoteTuple, sameRemoteTarget } from './remote/runtime-state.js';
 import type { RemoteTargetIdentity } from './remote/catalog.js';
+import type { RemoteStream } from './remote/relay.js';
 import type { RemoteRpcSessionOptions } from './remote/rpc-session.js';
 
 export type TargetFailure = 'invalid-reference' | 'gateway-mismatch' | 'not-configured' | 'identity-changed' | 'target-unaccepted' |
@@ -42,6 +43,7 @@ export interface RemoteRequestAuthorization {
   readonly context: Readonly<RemoteOperationContext>;
   readonly target: ResolvedRemoteTarget;
   assertCurrent(): void;
+  createRawStream(): RemoteStream;
   forExecution(resolver: TargetResolver, context: OperationContext, target?: ResolvedRemoteTarget): ExecutionAuthorization;
 }
 
@@ -217,16 +219,17 @@ export class TargetResolver {
     const scope = await (handle as ResolvedRemoteTarget).remoteScope(signal);
     return remoteOperationContext(descriptor, scope.managed);
   }
-  async authorizeRemoteRequest(reference: RemoteTargetReference, signal: AbortSignal): Promise<RemoteRequestAuthorization> {
+  async authorizeRemoteRequest(reference: RemoteTargetReference, signal?: AbortSignal): Promise<RemoteRequestAuthorization> {
     const { target, binding, runtime } = await this.resolveRemote(reference, signal);
     const context = remoteOperationContext(target.descriptor, binding.managed);
     const execution = Object.freeze({
-      assertCurrent: () => { signal.throwIfAborted(); binding.assertCurrent(reference.target, true); },
-      assertLive: () => { signal.throwIfAborted(); binding.assertLive(reference.target, true); },
+      assertCurrent: () => { signal?.throwIfAborted(); binding.assertCurrent(reference.target, true); },
+      assertLive: () => { signal?.throwIfAborted(); binding.assertLive(reference.target, true); },
     });
     return Object.freeze({
       context, target,
-      assertCurrent: () => { signal.throwIfAborted(); binding.assertCurrent(reference.target); },
+      assertCurrent: () => { signal?.throwIfAborted(); binding.assertCurrent(reference.target); },
+      createRawStream: () => { signal?.throwIfAborted(); return binding.createRawStream(reference.target); },
       forExecution: (resolver: TargetResolver, actual: OperationContext, sessionTarget?: ResolvedRemoteTarget) => {
         if (resolver !== this || actual.mode !== 'remote' || actual.gatewayId !== context.gatewayId ||
           actual.generation !== context.generation || actual.authorizationKey !== context.authorizationKey ||

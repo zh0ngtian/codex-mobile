@@ -27,7 +27,7 @@ import { OperationScheduler } from './operation-scheduler.js';
 import { ThreadObserver } from './thread-observer.js';
 import { GatewayRpc, publicRemoteRpcError, remoteUpstreamError, remoteUpstreamUnavailable } from './gateway-rpc.js';
 import { GatewayAttachments } from './gateway-attachments.js';
-import type { OperationContext } from './operation-queue.js';
+import type { OperationAuthorizationFence, OperationContext } from './operation-queue.js';
 import { withIndependentRemoteOperation } from './remote/operation-guard.js';
 
 const MAX_APP_SERVER_MESSAGE_BYTES = 16 * 1024 * 1024;
@@ -150,7 +150,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     observers: Set<FollowedThreadNotifications>; unsubscribes: Set<() => void>; close(): Promise<void> };
   const bundles = new Map<string, Promise<Bundle>>(); const contextBundles = new Map<string, Bundle>();
   let closing = false;
-  const getBundle = async (target: ResolvedRemoteTarget, context: OperationContext, signal?: AbortSignal): Promise<Bundle> => {
+  const getBundle = async (target: ResolvedRemoteTarget, context: OperationContext, signal?: AbortSignal, assertAuthorized?: OperationAuthorizationFence): Promise<Bundle> => {
     const key = target.descriptor.authorizationKey; let pending = bundles.get(key);
     if (!pending) {
       pending = (async () => {
@@ -185,9 +185,10 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     const bundle = await pending;
     if (!bundle.services.ready) {
       if (bundles.get(key) === pending) bundles.delete(key); await bundle.close();
-      if (closing) throw new Error('网关已关闭'); return getBundle(target, context, signal);
+      if (closing) throw new Error('网关已关闭'); return getBundle(target, context, signal, assertAuthorized);
     }
-    await target.assertCurrent(signal);
+    if (assertAuthorized) { signal?.throwIfAborted(); assertAuthorized(); }
+    else await target.assertCurrent(signal);
     contextBundles.set(context.authorizationKey, bundle); return bundle;
   };
   const targetObservers = new Set<FollowedThreadNotifications>(); const targetUnsubscribes = new Set<() => void>();
@@ -208,7 +209,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     directRequests: true, messagePending: (context, threadId) => restoredFollowUps?.hasPending(context, threadId) ?? false,
     gatewayCodexHome: home, upstreamUrl: options.upstreamUrl, resolver, localSessions: httpSessions, attachments,
     remoteConsumers: async (context, target, call) => {
-      const bundle = await getBundle(target, context, call.signal);
+      const bundle = await getBundle(target, context, call.signal, call.remoteAuthorization?.assertCurrent);
       return { projections: bundle.services.projections, sidechatReplay: bundle.services.sidechatReplay, notifications: bundle.notifications,
         uploadMeter: bundle.meter, isAvailable: () => bundle.services.ready,
         titleSummary: (threadId, automatic, call) => summarize(bundle.services.titles, bundle.notifications, threadId, automatic, call) };
@@ -366,9 +367,12 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     if (queuedRpc && ['/api/rpc', '/api/events', '/api/operations', '/api/read-snapshot'].includes(url.pathname)) {
       await queuedRpc.handle(request, response, url, reference); return;
     }
-    const context = apiRequest && resolver && url.pathname !== '/api/host' ? await resolver.operationContext(reference) : undefined;
+    const projectAuthorization = reference && url.pathname === '/api/projects'
+      ? await resolver!.authorizeRemoteRequest(reference) : undefined;
+    const context = projectAuthorization?.context ??
+      (apiRequest && resolver && url.pathname !== '/api/host' ? await resolver.operationContext(reference) : undefined);
     if (context?.mode === 'remote') {
-      delivery = await resolver!.authorizeOperation(context, 'read');
+      delivery = projectAuthorization?.assertCurrent ?? await resolver!.authorizeOperation(context, 'read');
       const write = response.write.bind(response); const end = response.end.bind(response); const writeHead = response.writeHead.bind(response);
       response.write = ((...args: any[]) => { delivery(); return Reflect.apply(write, response, args); }) as typeof response.write;
       response.end = ((...args: any[]) => { delivery(); return Reflect.apply(end, response, args); }) as typeof response.end;
@@ -445,8 +449,8 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
       response.setHeader('content-type', 'application/json; charset=utf-8');
       delivery(); response.end(JSON.stringify({ mode: 'remote' })); return;
     }
-    const target = context?.mode === 'remote' ? await resolver!.resolve(reference!) : undefined;
-    const bundle = target && context ? await getBundle(target, context) : undefined;
+    const target = projectAuthorization?.target ?? (context?.mode === 'remote' ? await resolver!.resolve(reference!) : undefined);
+    const bundle = target && context ? await getBundle(target, context, undefined, projectAuthorization?.assertCurrent) : undefined;
     const selectedNotifications = bundle?.notifications ?? notifications;
     const selectedTitles = bundle?.services.titles ?? titleSummaries;
     let mediaSource = bundle?.services.media;
@@ -543,7 +547,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     }
     if (url.pathname === "/api/projects") {
       try {
-        const projectState = bundle ? await bundle.services.projectState() : options.readProjectState
+        const projectState = bundle ? await bundle.services.projectState(undefined, projectAuthorization?.assertCurrent) : options.readProjectState
           ? await options.readProjectState()
           : {
               projects: options.readProjectDirectories

@@ -126,17 +126,18 @@ export class GatewayRpc {
       const rpcPost = url.pathname === '/api/rpc' && request.method === 'POST';
       const eventGet = url.pathname === '/api/events' && request.method === 'GET';
       const directEnvelope = reference && rpcPost && this.scheduler.directRequests ? await readRpcEnvelope(request) : undefined;
-      const directRpc = directEnvelope && !['initialize', 'initialized'].includes(directEnvelope.message.method ?? '') &&
+      const method = directEnvelope?.message.method;
+      const directHandshake = method === 'initialize' || method === 'initialized';
+      const directRpc = directEnvelope && !directHandshake &&
         (isReadOnlyRpc(directEnvelope.message) || !this.scheduler.hasLegacyOperation(directEnvelope.requestId));
       const marker = request.headers['x-codex-timing-marker'];
-      const method = directEnvelope?.message.method;
       const peer = request.socket.remoteAddress;
       // 外层已校验网关口令，且只对本机直连的验收请求返回时刻。
       const timing: RemoteReplyTiming | undefined = this.localTiming && reference && peer && peer === request.socket.localAddress &&
         typeof marker === 'string' && /^CDXTIMING-[A-Z0-9-]{8,48}$/.test(marker) &&
         (eventGet || (directRpc && method && TIMING_METHODS.has(method)))
         ? { marker, method, data: { receivedAt: performance.timeOrigin + enteredAt } } : undefined;
-      const remoteAuthorization = reference && (directRpc || eventGet)
+      const remoteAuthorization = reference && (directRpc || directHandshake || eventGet)
         ? await this.resolver.authorizeRemoteRequest(reference, call.signal) : undefined;
       const context = remoteAuthorization?.context ?? await this.resolver.operationContext(reference, call.signal);
       let value: unknown; let status = 200;

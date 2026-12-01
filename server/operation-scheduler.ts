@@ -534,7 +534,8 @@ export class OperationScheduler {
   private async protocolRpc(input: { context: OperationContext; sessionId: string; requestId: string; message: RpcMessage }, original?: SessionCallOptions) {
     const snapshot = structuredClone(input); const parents = captureRemoteOperation(); let delivery = () => {};
     if (snapshot.sessionId === SIDECHAT || !UUID.test(snapshot.sessionId) || !['initialize', 'initialized'].includes(snapshot.message.method ?? '')) throw new TypeError('仅允许原Session初始化协议');
-    const result = await this.budget(async call => {
+    const result = await this.budget(async budget => {
+      const call = { ...budget, remoteAuthorization: original?.remoteAuthorization };
       if (snapshot.context.mode === 'remote' && !this.directRequests) {
         const fence = await this.#options.resolver.authorizeOperation(snapshot.context, 'submit', call.signal);
         const target = await this.#options.resolver.resolve({ mode: 'remote', gatewayId: snapshot.context.gatewayId,
@@ -558,7 +559,8 @@ export class OperationScheduler {
         if (snapshot.message.method === 'initialize') this.#initializations.set(binding, { message: snapshot.message });
         else { const previous = this.#initializations.get(binding); if (!previous) throw new Error('原Session未完成initialize'); previous.notification = snapshot.message; }
       }
-      const fence = await this.#options.resolver.authorizeOperation(snapshot.context, 'read', call.signal);
+      const fence = call.remoteAuthorization?.assertCurrent ??
+        await this.#options.resolver.authorizeOperation(snapshot.context, 'read', call.signal);
       delivery = () => { fence(); parents(); this.assertOpen(); if (call.signal?.aborted || performance.now() >= call.deadline) throw new Error('协议原预算已结束'); };
       delivery(); return result;
     }, original);

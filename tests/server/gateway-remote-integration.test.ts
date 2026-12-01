@@ -16,6 +16,52 @@ import { createGateway } from '../../server/gateway.js';
 import * as projectReader from '../../server/codex-projects.js';
 import { gatewayRemote } from './fixtures/gateway-remote.js';
 
+it('远程网页冷启动的每个握手和项目目录请求各完整核验一次', async () => {
+  const f = await gatewayRemote();
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
+  const initialize = (name: string) => rpc({ id: 1, method: 'initialize', params: { clientInfo: { name, version: '1' } } });
+  try {
+    // 网关及目标已有管理会话，重新打开网页时使用全新的公开会话。
+    expect((await initialize('existing-browser')).status).toBe(200);
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    url.searchParams.set('sessionId', randomUUID());
+    await writeFile(join(f.targetHome, '.codex-global-state.json'),
+      JSON.stringify({ 'local-projects': { p: { id: 'p', rootPaths: [f.targetHome] } } }));
+    const bundle = (f.runtime as any).bundle;
+    const proof = vi.spyOn(bundle.provider, 'verifyBinding');
+    const identity = vi.spyOn(bundle.loader, 'verifyIdentity');
+    const expectOneProof = () => {
+      expect(proof).toHaveBeenCalledTimes(1);
+      expect(identity).toHaveBeenCalledTimes(1);
+      proof.mockClear();
+      identity.mockClear();
+    };
+    try {
+      const start = await initialize('new-browser');
+      expect(start.status).toBe(200);
+      expect(await start.json()).toMatchObject({ result: { codexHome: f.targetHome, gateway: { directRequests: true } } });
+      expectOneProof();
+      const ready = await rpc({ method: 'initialized' });
+      expect(ready.status).toBe(200);
+      expectOneProof();
+      expect(f.frames.filter(frame => frame.method === 'initialize' && frame.params.clientInfo.name === 'new-browser')).toHaveLength(1);
+
+      const projects = new URL('/api/projects', url.origin);
+      projects.search = url.search;
+      for (let index = 0; index < 2; index++) {
+        const response = await fetch(projects);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ projects: [f.targetHome] });
+        expectOneProof();
+      }
+    } finally { identity.mockRestore(); proof.mockRestore(); }
+  } finally { await gateway.close(); }
+}, 15000);
+
 it('已连接远程会话的设置读取和创建对话各只获取一次完整授权证明', async () => {
   const threadId = randomUUID();
   const f = await gatewayRemote(message => message.method === 'thread/start'
