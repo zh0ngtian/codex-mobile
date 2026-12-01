@@ -8,7 +8,7 @@ import {
 } from "./project-thread-list.js";
 import { isThreadRunning } from "./thread-visibility.js";
 import { canonicalRpc } from "./rpc-replay.js";
-import type { RemoteRequestAuthorization, TargetResolver } from "./targets.js";
+import { TargetResolutionError, type RemoteRequestAuthorization, type RemoteTargetReference, type TargetResolver } from "./targets.js";
 
 const REFRESH_MS = 30_000;
 const VIEW_TTL_MS = 86_400_000;
@@ -33,15 +33,48 @@ export type RemoteWorkspaceSnapshot = {
   models?: Record<string, any>[];
   rateLimits?: Record<string, any>;
   view?: WorkspaceView;
+  failedProjects?: string[];
 };
 
-type View = { selection: RemoteWorkspaceSelection; result?: WorkspaceView };
+type View = {
+  revision: number;
+  pages: Map<string, ProjectThreadPage>;
+  pending: Map<string, Promise<void>>;
+  failed: Set<string>;
+};
 type TargetState = {
-  base: Omit<RemoteWorkspaceSnapshot, "view">;
-  sessions: Map<string, { key: string; seenAt: number }>;
+  base: Omit<RemoteWorkspaceSnapshot, "view" | "failedProjects">;
+  sessions: Map<string, { selection: RemoteWorkspaceSelection; seenAt: number }>;
   views: Map<string, View>;
   previousRunning: Set<string>;
 };
+type ScheduledTarget = {
+  reference: RemoteTargetReference;
+  timer?: ReturnType<typeof setInterval>;
+  pending?: Promise<void>;
+};
+type WorkspaceRequest = (method: string, params?: Record<string, unknown>) => Promise<any>;
+
+function viewKey(selection: RemoteWorkspaceSelection) {
+  return JSON.stringify([selection.prioritized, selection.projectless]);
+}
+
+function projectView(selection: RemoteWorkspaceSelection, state: CodexProjectState) {
+  const projectless = [...new Set([...state.projectlessThreadIds, ...selection.projectless])];
+  const exceptions = new Set(selection.projects.exceptions);
+  const expanded = (cwd: string) => exceptions.has(cwd) === selection.projects.defaultCollapsed;
+  const projects = state.projects.filter(expanded);
+  if (projectless.length && expanded(PROJECTLESS_GROUP_ID)) projects.push(PROJECTLESS_GROUP_ID);
+  if (!state.projects.length && !projectless.length) projects.push("");
+  return { projects, projectless };
+}
+
+function targetReference({ gatewayId, managed, target }: RemoteContext): RemoteTargetReference {
+  return { mode: "remote", gatewayId, account: {
+    accountId: managed.accountId, accountUserId: managed.accountUserId,
+    ...(Object.hasOwn(managed, "userId") ? { userId: managed.userId } : {}),
+  }, target };
+}
 
 export function workspaceSelection(value: unknown): RemoteWorkspaceSelection | undefined {
   const values = (items: unknown): items is string[] => Array.isArray(items) &&
@@ -59,7 +92,7 @@ export function workspaceSelection(value: unknown): RemoteWorkspaceSelection | u
 export class RemoteWorkspace {
   private readonly lifetime = new AbortController();
   private readonly states = new Map<string, TargetState>();
-  private readonly pending = new Map<string, Promise<void>>();
+  private readonly targets = new Map<string, ScheduledTarget>();
   private discovering?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private revision = 0;
@@ -80,66 +113,139 @@ export class RemoteWorkspace {
     return state;
   }
 
-  /** 读取只登记显示范围，刷新由网关时钟派发。 */
-  read(context: RemoteContext, sessionId: string, selection: RemoteWorkspaceSelection): RemoteWorkspaceSnapshot {
+  async read(
+    context: RemoteContext,
+    sessionId: string,
+    selection: RemoteWorkspaceSelection,
+    call: SessionCallOptions,
+    refresh: boolean,
+  ): Promise<RemoteWorkspaceSnapshot> {
     const state = this.state(context.authorizationKey);
-    const key = JSON.stringify(selection);
+    const key = viewKey(selection);
     let view = state.views.get(key);
     if (!view) {
-      view = { selection };
+      view = { revision: 0, pages: new Map(), pending: new Map(), failed: new Set() };
       state.views.set(key, view);
     }
-    state.sessions.set(sessionId, { key, seenAt: Date.now() });
+    state.sessions.set(sessionId, { selection, seenAt: Date.now() });
+
+    const authorize = async () => {
+      const current = call.remoteAuthorization ??
+        await this.options.resolver.authorizeRemoteRequest(targetReference(context), call.signal);
+      current.assertCurrent();
+      if (current.context.authorizationKey !== context.authorizationKey) throw new TargetResolutionError("identity-changed");
+      if (!current.target.descriptor.online) throw new TargetResolutionError("target-offline");
+      return current;
+    };
+    if (refresh) {
+      const authorization = await authorize();
+      await this.refreshTarget(this.target(targetReference(context)), authorization);
+    }
+    const { projectState, pins } = state.base;
+    const groups = projectState ? projectView(selection, projectState) : undefined;
+    if (!refresh && projectState && pins && groups?.projects.some(cwd => !view.pages.has(cwd))) {
+      const authorization = await authorize();
+      const request = this.requester(authorization, call);
+      const pinned = pins.threads.map(thread => String(thread.id));
+      for (const cwd of groups.projects) {
+        if (!view.pages.has(cwd)) await this.loadPage(view, cwd, projectState, groups.projectless, selection.prioritized, pinned, request);
+      }
+    }
+
     const prioritized = new Set([...state.previousRunning, ...selection.prioritized]);
+    const pages = (groups?.projects ?? []).flatMap(cwd => {
+      const page = view.pages.get(cwd);
+      return cwd && page ? [[cwd, page] as [string, ProjectThreadPage]] : [];
+    });
+    const failures = (groups?.projects ?? []).filter(cwd => view.failed.has(cwd));
     return {
       ...state.base,
       summaries: state.base.summaries?.filter(thread => isThreadRunning(thread.status) || prioritized.has(String(thread.id))),
-      view: view.result,
+      view: { revision: view.revision, pages, ungrouped: groups?.projects.includes("") ? view.pages.get("")?.threads : undefined },
+      ...(failures.length ? { failedProjects: failures } : {}),
     };
   }
 
   start() {
-    this.tick();
-    this.timer = setInterval(() => this.tick(), REFRESH_MS);
+    this.discover();
+    this.timer = setInterval(() => this.discover(), REFRESH_MS);
     this.timer.unref();
   }
 
-  private tick() {
+  private target(reference: RemoteTargetReference) {
+    const key = canonicalRpc(reference);
+    let target = this.targets.get(key);
+    if (!target) {
+      target = { reference };
+      this.targets.set(key, target);
+    }
+    return target;
+  }
+
+  private discover() {
     if (this.discovering || this.lifetime.signal.aborted) return;
     this.discovering = this.options.resolver.directory(this.lifetime.signal).then(({ data, assertCurrent }) => {
       assertCurrent();
+      const known = new Set(data.targets.map(({ reference }) => canonicalRpc(reference)));
+      for (const [key, target] of this.targets) {
+        if (!known.has(key) && !target.pending) {
+          clearInterval(target.timer);
+          this.targets.delete(key);
+        }
+      }
       for (const { reference, online } of data.targets) {
         if (!online) continue;
-        const key = JSON.stringify(reference);
-        if (this.pending.has(key)) continue;
-        const running = this.refresh(reference).catch(() => undefined).finally(() => this.pending.delete(key));
-        this.pending.set(key, running);
+        const target = this.target(reference);
+        if (!target.timer && !target.pending) {
+          this.schedule(target);
+          void this.refreshTarget(target).catch(() => undefined);
+        }
       }
     }).catch(() => undefined).finally(() => { this.discovering = undefined; });
   }
 
-  private async refresh(reference: Parameters<TargetResolver["authorizeRemoteRequest"]>[0]) {
-    const signal = this.lifetime.signal;
-    const authorization = await this.options.resolver.authorizeRemoteRequest(reference, signal);
+  private schedule(target: ScheduledTarget) {
+    if (this.lifetime.signal.aborted) return;
+    target.timer = setInterval(() => { void this.refreshTarget(target).catch(() => undefined); }, REFRESH_MS);
+    target.timer.unref();
+  }
+
+  private refreshTarget(target: ScheduledTarget, manual?: RemoteRequestAuthorization) {
+    if (manual) {
+      clearInterval(target.timer);
+      target.timer = undefined;
+    }
+    if (!target.pending) {
+      target.pending = (async () => {
+        const authorization = manual ?? await this.options.resolver.authorizeRemoteRequest(target.reference, this.lifetime.signal);
+        if (!authorization.target.descriptor.online) throw new TargetResolutionError("target-offline");
+        await this.refresh(authorization);
+      })().finally(() => {
+        target.pending = undefined;
+        if (!target.timer) this.schedule(target);
+      });
+    }
+    return target.pending;
+  }
+
+  private requester(authorization: RemoteRequestAuthorization, call: SessionCallOptions): WorkspaceRequest {
     const { context } = authorization;
-    const state = this.state(context.authorizationKey);
-    const { base, sessions, views } = state;
-    const assertCurrent = () => { signal.throwIfAborted(); authorization.assertCurrent(); };
-    const call = { deadline: performance.now() + 60_000, signal, remoteAuthorization: authorization };
+    const assertCurrent = () => { call.signal?.throwIfAborted(); this.lifetime.signal.throwIfAborted(); authorization.assertCurrent(); };
     const requests = new Map<string, Promise<any>>();
     const inFlight = new Set<Promise<unknown>>();
-    const request = (method: string, params?: Record<string, unknown>) => {
+    return (method, params) => {
       const key = canonicalRpc([method, params]);
       const existing = requests.get(key);
       if (existing) return existing;
       const pending = (async () => {
         while (inFlight.size >= 2) await Promise.race(inFlight);
         assertCurrent();
-        const rpc = this.options.rpc(context, { id: randomUUID(), method, ...(params ? { params } : {}) }, call);
+        const rpc = this.options.rpc(context, { id: randomUUID(), method, ...(params ? { params } : {}) }, { ...call, remoteAuthorization: authorization });
         const settled = rpc.then(() => undefined, () => undefined);
         inFlight.add(settled);
         try {
           const response = await rpc;
+          assertCurrent();
           if (response.error != null || response.result == null) throw response.error ?? new Error("远程状态不可用");
           return response.result;
         } finally {
@@ -149,18 +255,23 @@ export class RemoteWorkspace {
       requests.set(key, pending);
       return pending;
     };
+  }
+
+  private async refresh(authorization: RemoteRequestAuthorization) {
+    const signal = this.lifetime.signal;
+    const { context, assertCurrent } = authorization;
+    const state = this.state(context.authorizationKey);
+    const { base, sessions, views } = state;
+    const request = this.requester(authorization, { deadline: performance.now() + 60_000, signal, remoteAuthorization: authorization });
 
     const now = Date.now();
-    const selected = new Set<string>();
-    for (const [session, { key, seenAt }] of sessions) {
-      if (now - seenAt < VIEW_TTL_MS) selected.add(key);
+    const active: RemoteWorkspaceSelection[] = [];
+    for (const [session, { selection, seenAt }] of sessions) {
+      if (now - seenAt < VIEW_TTL_MS) active.push(selection);
       else sessions.delete(session);
     }
-    const active: View[] = [];
-    for (const [key, view] of views) {
-      if (selected.has(key)) active.push(view);
-      else views.delete(key);
-    }
+    const selected = new Set(active.map(viewKey));
+    for (const [key, view] of views) if (!selected.has(key) && !view.pending.size) views.delete(key);
 
     const projects = this.options.projects(authorization, signal).then(value => {
       assertCurrent();
@@ -172,7 +283,7 @@ export class RemoteWorkspace {
     });
     const previouslyRunning = (base.summaries ?? []).filter(thread => isThreadRunning(thread.status)).map(thread => String(thread.id));
     const summaries = request("mobile/sidebar/summaries", {
-      threadIds: [...new Set([...previouslyRunning, ...active.flatMap(view => view.selection.prioritized)])].sort(),
+      threadIds: [...new Set([...previouslyRunning, ...active.flatMap(selection => selection.prioritized)])].sort(),
       includeRunning: true,
     }).then(({ data }) => {
       assertCurrent();
@@ -190,73 +301,77 @@ export class RemoteWorkspace {
       base.rateLimits = result;
     });
 
+    const navigation = Promise.allSettled([projects, pins, summaries]);
     const pages = Promise.allSettled([projects, pins]).then(async () => {
       if (!base.projectState || !base.pins) return;
       const projectState = base.projectState;
       const pinned = base.pins.threads.map(thread => String(thread.id));
-      for (const view of active) {
-        assertCurrent();
-        const next = await this.refreshView(view, projectState, pinned, request);
-        assertCurrent();
-        view.result = next;
+      const planned = new Map<View, Set<string>>();
+      for (const { selection } of [...sessions.values()]) {
+        const view = views.get(viewKey(selection));
+        if (!view) continue;
+        const groups = projectView(selection, projectState);
+        const done = planned.get(view) ?? new Set<string>();
+        planned.set(view, done);
+        for (const cwd of groups.projects) {
+          if (done.has(cwd)) continue;
+          done.add(cwd);
+          await this.loadPage(view, cwd, projectState, groups.projectless, selection.prioritized, pinned, request);
+        }
       }
     });
-    await Promise.allSettled([pages, summaries, models, rateLimits]);
+    const [results] = await Promise.all([navigation, Promise.allSettled([pages, models, rateLimits])]);
+    signal.throwIfAborted();
     assertCurrent();
     if (sessions.size) this.options.updated(context);
+    const failure = results.find(result => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
   }
 
-  private async refreshView(
-    { selection, result }: View,
+  private loadPage(
+    view: View,
+    cwd: string,
     projectState: CodexProjectState,
+    projectless: string[],
+    prioritized: string[],
     pinned: string[],
-    request: (method: string, params: Record<string, unknown>) => Promise<any>,
-  ): Promise<WorkspaceView> {
-    const exceptions = new Set(selection.projects.exceptions);
-    const expanded = (cwd: string) => exceptions.has(cwd) === selection.projects.defaultCollapsed;
-    const projectless = [...new Set([...projectState.projectlessThreadIds, ...selection.projectless])];
-    const excluded = new Set([...pinned, ...selection.prioritized]);
-    const client = { request, ...projectState };
-    const pages = new Map(result?.pages);
-    const visible = projectState.projects.filter(expanded);
-    for (const cwd of pages.keys()) if (!visible.includes(cwd) && cwd !== PROJECTLESS_GROUP_ID) pages.delete(cwd);
-    for (const cwd of visible) {
-      try {
-        pages.set(cwd, await loadProjectThreadRecords(
-          client, cwd, null, new Set([...excluded, ...projectless]), new Set([...pinned, ...projectless]),
-        ));
-      } catch {
-        // 单个项目失败保留最近一次成功结果。
-      }
-    }
-    if (projectless.length && expanded(PROJECTLESS_GROUP_ID)) {
-      try {
+    request: WorkspaceRequest,
+  ): Promise<void> {
+    const pending = view.pending.get(cwd);
+    if (pending) return pending;
+    const work = (async () => {
+      const excluded = [...new Set([...pinned, ...prioritized])];
+      let page: ProjectThreadPage;
+      if (cwd === PROJECTLESS_GROUP_ID) {
         const { data, nextCursor } = await request("mobile/sidebar/projectless", {
-          threadIds: projectless, excludedThreadIds: [...excluded], fixedExcludedThreadIds: pinned, cursor: null,
+          threadIds: projectless, excludedThreadIds: excluded, fixedExcludedThreadIds: pinned, cursor: null,
         }) as ThreadListResponse;
-        pages.set(PROJECTLESS_GROUP_ID, { threads: data, hasMore: !!nextCursor, nextCursor: nextCursor ?? null });
-      } catch {
-        // 下一轮继续更新原分组。
-      }
-    } else {
-      pages.delete(PROJECTLESS_GROUP_ID);
-    }
-    let ungrouped: Thread[] | undefined;
-    if (!projectState.projects.length && !projectless.length) {
-      try {
+        page = { threads: data, hasMore: !!nextCursor, nextCursor: nextCursor ?? null };
+      } else if (cwd) {
+        page = await loadProjectThreadRecords(
+          { request, ...projectState }, cwd, null, new Set([...excluded, ...projectless]), new Set([...pinned, ...projectless]),
+        );
+      } else {
         const { data } = await request("thread/list", { limit: 50, sortKey: "recency_at", useStateDbOnly: true }) as ThreadListResponse;
-        ungrouped = data;
-      } catch {
-        ungrouped = result?.ungrouped;
+        page = { threads: data, hasMore: false, nextCursor: null };
       }
-    }
-    return { revision: ++this.revision, pages: [...pages], ungrouped };
+      view.pages.set(cwd, page);
+      view.failed.delete(cwd);
+      view.revision = ++this.revision;
+    })().catch(() => {
+      view.failed.add(cwd);
+    }).finally(() => {
+      view.pending.delete(cwd);
+    });
+    view.pending.set(cwd, work);
+    return work;
   }
 
   async close() {
     this.lifetime.abort();
     clearInterval(this.timer);
+    for (const target of this.targets.values()) clearInterval(target.timer);
     await this.discovering;
-    await Promise.all(this.pending.values());
+    await Promise.allSettled([...this.targets.values()].map(target => target.pending));
   }
 }

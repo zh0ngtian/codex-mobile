@@ -96,82 +96,109 @@ it('已连接远程会话的设置读取和创建对话各只获取一次完整�
   } finally { await gateway.close(); }
 });
 
-it('远程工作区由网关每 30 秒更新，两次冷启动只读取同一份状态', async () => {
+it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后重新计时 30 秒', async () => {
   let round = 1;
-  let cwd = '';
+  let projects: string[] = [];
   const f = await gatewayRemote(message => {
     switch (message.method) {
       case 'threadSection/list': return { data: [{ id: DESKTOP_PINNED_SECTION_ID }], nextCursor: null };
-      case 'thread/list': return { data: message.params.cwd === cwd
-        ? [{ id: 'listed', name: `第 ${round} 轮会话`, cwd }] : [], nextCursor: null };
+      case 'thread/list': {
+        const cwd = message.params.cwd;
+        const index = projects.indexOf(cwd);
+        return { data: index < 0 ? [] : [{ id: String(index), name: `第 ${round} 轮会话`, cwd }], nextCursor: null };
+      }
       case 'thread/loaded/list': return { data: [], nextCursor: null };
       case 'model/list': return { data: [{ model: `model-${round}` }] };
       case 'account/rateLimits/read': return { rateLimits: { usedPercent: round } };
     }
   });
-  cwd = f.targetHome;
-  await writeFile(join(cwd, '.codex-global-state.json'),
-    JSON.stringify({ 'local-projects': { p: { id: 'p', rootPaths: [cwd] } } }));
+  projects = ['已有缓存', '待加载', '保持折叠'].map(name => join(f.targetHome, name));
+  const [ours, missing] = projects;
+  await Promise.all(projects.map(cwd => mkdir(cwd)));
+  await writeFile(join(f.targetHome, '.codex-global-state.json'),
+    JSON.stringify({ 'local-projects': Object.fromEntries(projects.map((cwd, id) => [id, { id: String(id), rootPaths: [cwd] }])) }));
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
     staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
-  const connect = (name: string) => {
+  const connect = async (name: string) => {
     const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
     url.search = new URLSearchParams({ mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
     const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
-    return {
-      async initialize() {
-        const response = await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name, version: '1' } } });
-        expect(await response.json()).toMatchObject({ result: { gateway: { workspaceSnapshot: true } } });
-        expect((await rpc({ method: 'initialized' })).status).toBe(200);
-      },
-      async cached() {
-        const response = await rpc({ id: 2, method: 'mobile/workspace/read', params: {
-          projects: { defaultCollapsed: true, exceptions: [cwd] }, prioritized: [], projectless: [],
-        } });
-        expect(response.status).toBe(200);
-        return (await response.json() as any).result;
-      },
-      async live() {
-        const response = await rpc({ id: 3, method: 'thread/list', params: { cwd, limit: 5, useStateDbOnly: true } });
-        return await response.json();
-      },
+    const response = await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name, version: '1' } } });
+    expect(await response.json()).toMatchObject({ result: { gateway: { workspaceSnapshot: true } } });
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    return async (expanded: string[], refresh = false) => {
+      const response = await rpc({ id: 2, method: 'mobile/workspace/read', params: {
+        projects: { defaultCollapsed: true, exceptions: expanded }, prioritized: [], projectless: [], refresh,
+      } });
+      expect(response.status).toBe(200);
+      return (await response.json() as any).result;
     };
   };
   const tracked = () => f.frames.filter(frame => [
     'command/exec', 'thread/list', 'threadSection/list', 'thread/loaded/list', 'model/list', 'account/rateLimits/read',
   ].includes(frame.method));
+  const page = (cwd: string, version: number) => [cwd, { threads: [{ cwd, name: `第 ${version} 轮会话` }] }];
+  const modelReads = () => f.frames.filter(frame => frame.method === 'model/list').length;
   try {
-    const first = connect('first-browser');
-    const second = connect('second-browser');
-    // 先验证没有浏览器时，网关已经更新了一轮共享状态。
     await until(() => f.frames.some(frame => frame.method === 'account/rateLimits/read'));
-    await first.initialize();
-    await vi.waitFor(async () => expect(await first.cached()).toMatchObject({
-      projectState: { projects: [cwd] }, pins: { threads: [] }, summaries: [],
-      models: [{ model: 'model-1' }], rateLimits: { rateLimits: { usedPercent: 1 } },
+    const first = await connect('first-browser');
+    await vi.waitFor(async () => expect(await first([])).toMatchObject({
+      projectState: { projects: expect.arrayContaining(projects) }, pins: { threads: [] }, summaries: [],
+      models: [{ model: 'model-1' }], rateLimits: { rateLimits: { usedPercent: 1 } }, view: { pages: [] },
     }));
-    const firstRound = tracked().length;
     expect(f.frames.filter(frame => frame.method === 'thread/list' && frame.params.cwd)).toHaveLength(0);
-    await second.initialize();
-    expect((await second.cached()).models).toEqual([{ model: 'model-1' }]);
-    round = 2;
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect((await first.cached()).models).toEqual([{ model: 'model-1' }]);
-    expect(tracked()).toHaveLength(firstRound);
-    await vi.advanceTimersByTimeAsync(1);
-    await vi.waitFor(async () => expect(await first.cached()).toMatchObject({
-      models: [{ model: 'model-2' }], view: { pages: [[cwd, { threads: [{ id: 'listed', name: '第 2 轮会话' }] }]] },
-    }));
-    const secondRound = tracked().length;
 
-    const cold = connect('cold-browser');
-    await cold.initialize();
-    expect(await cold.cached()).toEqual(await second.cached());
-    expect(tracked()).toHaveLength(secondRound);
-    expect(f.frames.filter(frame => frame.method === 'thread/list' && frame.params.cwd)).toHaveLength(1);
+    const initiallyTracked = tracked().length;
+    expect(await first([ours])).toMatchObject({ view: { pages: [page(ours, 1)] } });
+    expect(tracked().slice(initiallyTracked)).toMatchObject([{ method: 'thread/list', params: { cwd: ours } }]);
+    const second = await connect('second-browser');
+    const beforeMissing = tracked().length;
+    const snapshots = await Promise.all([first([ours, missing]), second([ours, missing])]);
+    for (const snapshot of snapshots) {
+      expect(snapshot.view.pages).toHaveLength(2);
+      for (const cwd of [ours, missing]) {
+        expect(snapshot.view.pages.find(([project]: [string]) => project === cwd)).toMatchObject(page(cwd, 1));
+      }
+    }
+    expect(tracked().slice(beforeMissing)).toMatchObject([{ method: 'thread/list', params: { cwd: missing } }]);
+    const cold = await connect('cold-browser');
+    const beforeCold = tracked().length;
+    expect(await cold([ours, missing])).toEqual(snapshots[0]);
+    expect(tracked()).toHaveLength(beforeCold);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    round = 2;
+    const beforeManual = modelReads();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const projectState = GatewayRemoteServices.prototype.projectState;
+    const holdManual = vi.spyOn(GatewayRemoteServices.prototype, 'projectState')
+      .mockImplementationOnce(async function (this: GatewayRemoteServices, ...args) {
+        await held;
+        return projectState.apply(this, args);
+      });
+    const manual = second([ours, missing], true);
+    void manual.catch(() => undefined);
+    try {
+      await until(() => holdManual.mock.calls.length === 1 && modelReads() === beforeManual + 1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(modelReads()).toBe(beforeManual + 1);
+    } finally {
+      holdManual.mockRestore();
+      release();
+    }
+    expect(await manual).toMatchObject({ models: [{ model: 'model-2' }] });
     round = 3;
-    expect(await cold.live()).toMatchObject({ result: { data: [{ name: '第 3 轮会话' }] } });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect((await cold([ours, missing])).models).toEqual([{ model: 'model-2' }]);
+    expect(modelReads()).toBe(beforeManual + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(async () => expect(await cold([ours, missing])).toMatchObject({
+      models: [{ model: 'model-3' }], rateLimits: { rateLimits: { usedPercent: 3 } },
+    }));
+    expect(modelReads()).toBe(beforeManual + 2);
+    expect(f.frames.some(frame => frame.method === 'thread/list' && frame.params.cwd === projects[2])).toBe(false);
   } finally {
     await gateway.close();
     vi.useRealTimers();

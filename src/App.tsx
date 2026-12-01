@@ -814,7 +814,8 @@ function BackendWorkspace({
   if (!threadRefreshRef.current) threadRefreshRef.current = createLatestClientRefresh<AppServerClient>();
   const cachedWorkspaceRefresh = useRef<ReturnType<typeof createLatestClientRefresh<AppServerClient>> | null>(null);
   if (!cachedWorkspaceRefresh.current) cachedWorkspaceRefresh.current = createLatestClientRefresh<AppServerClient>();
-  const cachedWorkspaceRevisions = useRef<{ client?: AppServerClient; pins?: number; view?: number }>({});
+  const cachedWorkspaceRevisions = useRef<{ client?: AppServerClient; pins?: number; view?: number; selection?: string }>({});
+  const refreshWorkspaceOnReady = useRef(false);
   const [threadListRefreshing, setThreadListRefreshing] = useState(false);
   const [projectLoadedCounts, setProjectLoadedCounts] = useState<Record<string, number>>({});
   const decorateThreadProject = (thread: AnyRecord): AnyRecord => {
@@ -1120,8 +1121,9 @@ function BackendWorkspace({
     }
   }
 
-  function loadCachedWorkspace(client: AppServerClient) {
-    return cachedWorkspaceRefresh.current!.run(client, async () => {
+  function loadRemoteWorkspace(client: AppServerClient, refresh = false) {
+    const coordinator = refresh ? threadRefreshRef.current! : cachedWorkspaceRefresh.current!;
+    return coordinator.run(client, async () => {
       const storage = window.localStorage;
       const collapsed = readCollapsedProjectKeys(storage);
       const selection = {
@@ -1130,13 +1132,16 @@ function BackendWorkspace({
         projectless: readLocalProjectlessThreadIds(storage, backend.id),
       };
       const pinRevision = pinnedRevisionRef.current;
+      const refreshSequence = refreshSequenceRef.current;
       try {
-        const snapshot = await client.request<RemoteWorkspaceSnapshot>("mobile/workspace/read", selection, { priority: "background-visible" });
+        const snapshot = await client.request<RemoteWorkspaceSnapshot>("mobile/workspace/read",
+          refresh ? { ...selection, refresh: true } : selection,
+          { priority: refresh ? "foreground" : "background-visible" });
         if (client !== clientRef.current || client.signal.aborted) return;
+        if (!refresh && (threadRefreshRef.current!.pending(client) || refreshSequence !== refreshSequenceRef.current)) return;
         if (snapshot.models) applyRemoteModelCatalog(snapshot.models);
         if (snapshot.rateLimits) setRateLimits(snapshot.rateLimits);
-        if (threadRefreshRef.current!.pending(client)) return;
-        const { projectState, pins, view, summaries } = snapshot;
+        const { projectState, pins, view, summaries, failedProjects } = snapshot;
         if (!projectState) return;
         const current = cachedWorkspaceRevisions.current;
         if (current.client !== client) {
@@ -1156,8 +1161,12 @@ function BackendWorkspace({
         const pages = view?.pages.filter(([cwd]) => expandedSet.has(cwd));
         const settled = !!pins && summaries !== undefined && expanded.every(cwd => pages?.some(([page]) => page === cwd)) &&
           (projectState.projects.length > 0 || projectlessIds.length > 0 || view?.ungrouped !== undefined);
-        const changedView = view && view.revision !== current.view;
-        if (changedView) current.view = view.revision;
+        const selectionKey = JSON.stringify(selection);
+        const changedView = view && (view.revision !== current.view || selectionKey !== current.selection);
+        if (changedView) {
+          current.view = view.revision;
+          current.selection = selectionKey;
+        }
         if (settled) setNewChatProjectCatalogReady(true);
         threadListLoaderRef.current!.applyWorkspace(projectlessIds, {
           summaries,
@@ -1166,8 +1175,15 @@ function BackendWorkspace({
           pinnedThreadIds: [...readLocalPinned()],
           prioritizedThreadIds: [...readPrioritizedThreadIds()],
         }, settled);
+        if (failedProjects?.includes("")) setThreadListState(current => current === "loading" ? "error" : current);
+        if (failedProjects?.some(cwd => expandedSet.has(cwd))) {
+          setProjectThreadStates(current => ({
+            ...current, ...Object.fromEntries(failedProjects.filter(cwd => expandedSet.has(cwd)).map(cwd => [cwd, "error"])),
+          }));
+        }
       } catch (reason) {
         if (client !== clientRef.current || client.signal.aborted) return;
+        if (refresh) setThreadListState(current => current === "loading" ? "error" : current);
         if (reason instanceof RemoteGatewayError && reason.reason === "authorization-required") setError(reason.message);
         throw reason;
       }
@@ -1179,8 +1195,8 @@ function BackendWorkspace({
     options: { silent?: boolean; background?: boolean } = {},
   ) {
     if (!client || client !== clientRef.current) return;
-    if (client.remoteWorkspaceSnapshot && (options.silent || options.background)) {
-      return loadCachedWorkspace(client);
+    if (client.remoteWorkspaceSnapshot) {
+      return loadRemoteWorkspace(client, !options.silent && !options.background);
     }
     return threadRefreshRef.current!.run(client, async () => {
       if (client !== clientRef.current || client.signal?.aborted) return;
@@ -1479,6 +1495,7 @@ function BackendWorkspace({
     setThreadListState((current) => current === "error" ? "loading" : current);
     setRefreshing(true);
     if (!clientRef.current) {
+      refreshWorkspaceOnReady.current = true;
       connectionManagerRef.current?.reconnect(backend.id);
       return;
     }
@@ -1572,7 +1589,7 @@ function BackendWorkspace({
           const params = (message.params ?? {}) as AnyRecord;
           if (message.method === "mobile/workspace/updated") {
             if (!disposed && client === clientRef.current && client.remoteWorkspaceSnapshot && isClientForeground()) {
-              void loadCachedWorkspace(client).catch(() => undefined);
+              void loadRemoteWorkspace(client).catch(() => undefined);
             }
             return;
           }
@@ -2092,8 +2109,14 @@ function BackendWorkspace({
         const initializeWorkspace = async () => {
           try {
             if (disposed || manager.client(backend.id) !== source) return;
+            const manualRefresh = refreshWorkspaceOnReady.current;
+            refreshWorkspaceOnReady.current = false;
             const settings = await runWorkspaceBootstrap({
-              loadThreads: () => loadThreads(client, { background: true }).finally(() => {
+              loadThreads: () => loadThreads(client, { background: !manualRefresh }).catch(reason => {
+                if (manualRefresh && client === clientRef.current && !client.signal.aborted) {
+                  setError(reason instanceof Error ? reason.message : String(reason));
+                }
+              }).finally(() => {
                 if (!disposed && client === clientRef.current && !client.signal?.aborted) setRefreshing(false);
               }),
               loadSettings: (options) => isRemote ? Promise.resolve(null) : Promise.all([
