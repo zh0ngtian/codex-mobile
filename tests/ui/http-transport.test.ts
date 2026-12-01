@@ -112,6 +112,33 @@ it('直连普通读取503立即失败，不查询旧operation或自动重发', a
   expect(paths).toEqual(['/api/rpc']);
 });
 
+it('Remote 同一网关只先发两个后台读取，三项前台设置仍能同时发出', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(gatewayOutbox, 'list').mockResolvedValue([]);
+  const started: string[] = [];
+  const release: Array<() => void> = [];
+  const transport = setup((async (_url, init) => {
+    const message = JSON.parse(String(init?.body)).message;
+    started.push(message.method);
+    if (message.method === 'thread/list') await new Promise<void>(resolve => release.push(resolve));
+    return new Response(JSON.stringify({ result: {} }));
+  }) as typeof fetch, 'remote-foreground-settings-capacity', 'remote');
+  await vi.advanceTimersByTimeAsync(0);
+  const reads = [1, 2, 3].map(id => transport.send(JSON.stringify({ id, method: 'thread/list' }), 10000, 'background'));
+  await vi.advanceTimersByTimeAsync(0);
+  try {
+    expect(started).toEqual(['thread/list', 'thread/list']);
+    const settings = ['model/list', 'permissionProfile/list', 'config/read'];
+    await Promise.all(settings.map((method, index) => transport.send(JSON.stringify({ id: 4 + index, method }))));
+    expect(started.slice(2, 5)).toEqual(settings);
+  } finally {
+    for (const resolve of release.splice(0)) resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const resolve of release.splice(0)) resolve();
+    await Promise.all(reads);
+  }
+});
+
 it('后台读取等待调度期间耗尽原预算后不再发送', async () => {
   vi.useFakeTimers(); const methods: string[] = []; let release!: () => void;
   const transport = setup((async (_input, init) => {

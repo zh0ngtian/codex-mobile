@@ -79,3 +79,4 @@ export class HttpRequestScheduler {
 }
 
 export const httpRequestScheduler = new HttpRequestScheduler();
+export const remoteHttpRequestScheduler = new HttpRequestScheduler(2);

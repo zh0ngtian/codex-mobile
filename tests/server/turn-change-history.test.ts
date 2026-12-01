@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TurnChangeHistory, countCompleteDiff } from "../../server/turn-change-history.js";
 
 import { remoteRollouts } from '../../server/rollout-source.js';
@@ -45,6 +45,22 @@ const change = (additions: number, deletions: number) => expect.objectContaining
 
 describe.each(["Local", "Remote"])("回合 Git 改动统计 %s", mode => {
   beforeEach(() => { currentMode = mode; });
+  if (mode === "Remote") it("从原始创建回执确认无项目的根目录时，用实时差异统计且发送前不扫描 rollout", async () => {
+    const { home, service } = await fixture();
+    const rollouts = contexts.get(home)!.rollouts;
+    const locate = vi.spyOn(rollouts, "begin");
+    const command = vi.spyOn(contexts.get(home)!.target.commands, "execute");
+    service.observe({ method: "thread/started", params: { thread: { id: threadId, cwd: "/", gitInfo: null } } }, { defaultRoot: true });
+    await service.beforeStart(threadId);
+    expect(locate).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    event(service, "turn/started", { threadId, turn: { id: "turn-1" } });
+    event(service, "turn/diff/updated", { threadId, turnId: "turn-1", diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n-old\n+one\n+two\n" });
+    await end(service);
+    await expect(service.get(threadId, { id: "turn-1" })).resolves.toEqual({ additions: 2, deletions: 1, source: "live-diff" });
+    expect(locate).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+  });
   it("命令写文件并提交后仍统计 +2/-1，并保持用户 index", async () => {
     const { cwd, service } = await fixture();
     await begin(service, cwd);
