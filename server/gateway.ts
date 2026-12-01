@@ -257,7 +257,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     followed: (context, threadId) => context.mode === 'local' ? notifications.followedThreadIds.has(threadId) : contextBundles.get(context.authorizationKey)?.notifications.followedThreadIds.has(threadId) === true,
   }) : undefined;
   conversationObserver?.start();
-  const queuedRpc = resolver && scheduler ? new GatewayRpc(resolver, scheduler) : undefined;
+  const queuedRpc = resolver && scheduler ? new GatewayRpc(resolver, scheduler, Boolean(options.accessToken)) : undefined;
   const followUps = await FollowUps.open(home, httpSessions, scheduler && resolver ? {
     context: await resolver.operationContext(),
     sessions: context => scheduler.sessionsForTarget(context, { deadline: performance.now() + 60000 }),

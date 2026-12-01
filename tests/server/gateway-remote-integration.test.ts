@@ -83,6 +83,56 @@ it('远程网页可等待同一游标的新事件，等待和交付共用一次�
   } finally { controller.abort(); await gateway.close(); }
 });
 
+it('本机授权测量记录真实 Relay 收发和首个完整回复标记', async () => {
+  const threadId = randomUUID();
+  const marker = 'CDXTIMING-REMOTE-REPLY';
+  const f = await gatewayRemote(message => message.method === 'turn/start'
+    ? { turn: { id: 'turn', status: 'inProgress' } } : undefined);
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver, accessToken: 'test-token' });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ token: 'test-token', mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const headers = { 'x-codex-timing-marker': marker };
+  const rpc = (message: unknown, trace = false) => fetch(url, { method: 'POST', headers: trace ? headers : undefined,
+    body: JSON.stringify({ requestId: randomUUID(), message }) });
+  const timing = (response: Response) => JSON.parse(response.headers.get('x-codex-remote-timing') ?? 'null');
+  try {
+    expect((await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name: 'timing-test', version: '1' } } })).status).toBe(200);
+    expect((await rpc({ method: 'initialized' })).status).toBe(200);
+    expect(timing(await rpc({ id: 2, method: 'model/list' }))).toBeNull();
+    const read = timing(await rpc({ id: 3, method: 'model/list' }, true));
+    expect(read).toEqual({ receivedAt: expect.any(Number), sentAt: expect.any(Number), returnedAt: expect.any(Number) });
+    expect(read.sentAt).toBeGreaterThanOrEqual(read.receivedAt);
+    expect(read.returnedAt).toBeGreaterThanOrEqual(read.sentAt);
+    const start = timing(await rpc({ id: 4, method: 'turn/start', params: { threadId, input: [] } }, true));
+    expect(start.sentAt).toBeGreaterThanOrEqual(start.receivedAt);
+    expect(start.returnedAt).toBeGreaterThanOrEqual(start.sentAt);
+    const endpoint = new URL(url); endpoint.pathname = '/api/events';
+    const first = await (await fetch(endpoint)).json() as { epoch: string; cursor: number };
+    endpoint.searchParams.set('epoch', first.epoch); endpoint.searchParams.set('after', String(first.cursor)); endpoint.searchParams.set('wait', '1');
+    const publish = f.prompts.get('timing-test')!;
+    const delta = (delta: string) => ({ method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn', itemId: 'answer', delta } });
+    publish(delta('CDXTIMING-'));
+    const partial = await fetch(endpoint, { headers });
+    expect(timing(partial)).toBeNull();
+    const page = await partial.json() as { cursor: number };
+    endpoint.searchParams.set('after', String(page.cursor));
+    publish(delta('REMOTE-REPLY'));
+    const response = await fetch(endpoint, { headers });
+    expect(await response.json()).toMatchObject({ messages: [{ method: 'item/started', params: {
+      threadId, turnId: 'turn', item: { id: 'answer', type: 'agentMessage', text: marker },
+    } }] });
+    expect(timing(response)).toEqual({ receivedAt: expect.any(Number), replyArrivedAt: expect.any(Number) });
+    expect(timing(response).replyArrivedAt).toBeGreaterThanOrEqual(start.returnedAt);
+    endpoint.searchParams.delete('wait');
+    expect(timing(await fetch(endpoint))).toBeNull();
+    const unauthorized = new URL(endpoint); unauthorized.searchParams.delete('token');
+    const denied = await fetch(unauthorized, { headers });
+    expect(denied.status).toBe(401);
+    expect(timing(denied)).toBeNull();
+  } finally { await gateway.close(); }
+}, 15000);
+
 it('另一台设备正在握手时，公开项目目录和会话初始化都返回成功', async () => {
   const f = await gatewayRemote();
   const other = { environmentId: 'remote-env', installationId: 'remote-install' };

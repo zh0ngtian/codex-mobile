@@ -113,7 +113,7 @@ export class OperationScheduler {
   hasLegacyOperation(id: string) { return this.#legacyIds?.has(id) ?? true; }
   directRpc(context: OperationContext, sessionId: string, envelope: PublicRpcEnvelope, original: SessionCallOptions): Promise<RpcMessage> {
     return this.own(() => this.budget(async budget => {
-      const call = { ...budget, remoteAuthorization: original.remoteAuthorization };
+      const call = { ...budget, remoteAuthorization: original.remoteAuthorization, timing: original.timing };
       const sessions = await this.sessions(context, call);
       const response = await sessions.publicRpc(sessionId, envelope, call);
       this.snapshots.put(context, envelope.message, response);
@@ -568,7 +568,7 @@ export class OperationScheduler {
     context = structuredClone(context); const parents = captureRemoteOperation(); let delivery = () => {};
     if (sessionId === SIDECHAT || !UUID.test(sessionId) || !Number.isSafeInteger(after) || after < 0) throw new TypeError('需要原Session与合法事件游标');
     const result = await this.budget(async budget => {
-      const call = { ...budget, remoteAuthorization: original?.remoteAuthorization };
+      const call = { ...budget, remoteAuthorization: original?.remoteAuthorization, timing: original?.timing };
       const sessions = await this.sessions(context, call); const result = await sessions.readEvents(sessionId, after, call, previousEpoch, wait);
       this.#options.onEvents?.(context, sessionId, result);
       const fence = call.remoteAuthorization?.assertCurrent ??
