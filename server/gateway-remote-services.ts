@@ -65,7 +65,7 @@ export class GatewayRemoteServices {
     }
   }
   private assertOpen(): void { if (this.closed) throw new Error('目标消费者已关闭'); }
-  async projectState(signal?: AbortSignal, assertAuthorized?: OperationAuthorizationFence) {
+  async projectState(signal?: AbortSignal, assertAuthorized?: OperationAuthorizationFence, refresh = false) {
     this.assertOpen();
     if (assertAuthorized) assertAuthorized();
     else await this.target.assertCurrent(signal);
@@ -96,7 +96,7 @@ export class GatewayRemoteServices {
       this.projectRefresh = work;
       void work.finally(() => { if (this.projectRefresh === work) this.projectRefresh = undefined; }).catch(() => {});
     }
-    if (!this.projectSnapshot) await this.projectRefresh;
+    if (refresh || !this.projectSnapshot) await this.projectRefresh;
     if (assertAuthorized) assertAuthorized();
     else await this.target.assertCurrent(signal);
     this.assertOpen(); signal?.throwIfAborted();

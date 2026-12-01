@@ -220,7 +220,8 @@ export class OperationScheduler {
     if (!isReadOnlyRpc(message)) throw new TypeError('后台入口只允许可信只读方法');
     const binding = key([context, { ...message, id: undefined }]);
     const current = this.#hostedReads.get(binding); if (current) return current;
-    const work = this.own(() => this.budget(async call => {
+    const work = this.own(() => this.budget(async budget => {
+      const call = { ...budget, remoteAuthorization: original?.remoteAuthorization };
       if (context.mode === 'local' || this.directRequests) {
         const response = await (await this.sessions(context, call)).hostedRpc(message, randomUUID(), call);
         this.snapshots.put(context, message, response); return response;

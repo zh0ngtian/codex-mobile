@@ -1,3 +1,4 @@
+import { workspaceSelection, type RemoteWorkspace } from './remote-workspace.js';
 import { snapshotRead } from './remote-read-snapshots.js';
 import { performance } from 'node:perf_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -32,7 +33,8 @@ export function publicRemoteRpcError(error: unknown, readOnly: boolean) {
 /** 公共 RPC 复用 Session/WAL；历史账本只供原 UUID 对账，现行请求不离线入队。 */
 export class GatewayRpc {
   private readonly sessions = new Map<string, HttpSessions>();
-  constructor(private resolver: TargetResolver, private scheduler: OperationScheduler, private localTiming = false) {}
+  constructor(private resolver: TargetResolver, private scheduler: OperationScheduler, private localTiming = false,
+    private workspace?: RemoteWorkspace) {}
   async hosted(context: OperationContext, id: string, message: import('./http-session.js').RpcMessage, call: SessionCallOptions, queryOnly = false) {
     if (!UUID.test(id)) reject(400, '请求 UUID 无效');
     if (this.scheduler.directRequests && !queryOnly && !this.scheduler.hasLegacyOperation(id)) return { status: 200, body: await this.scheduler.directHosted(context, message, id, call) };
@@ -59,6 +61,13 @@ export class GatewayRpc {
   async dispatch(context: OperationContext, sessionId: string, envelope: PublicRpcEnvelope, call: SessionCallOptions) {
     if (!UUID.test(sessionId) || [HOSTED_SESSION_ID, SIDECHAT].includes(sessionId)) reject(400, 'Session ID 无效或保留');
     const binding = JSON.stringify(context); const message = envelope.message;
+    if (message.method === 'mobile/workspace/read') {
+      const selection = workspaceSelection(message.params);
+      if (!this.workspace || context.mode !== 'remote' || !selection || message.id == null) reject(400, '无效的远程工作区读取');
+      const fence = call.remoteAuthorization?.assertCurrent ?? await this.resolver.authorizeOperation(context, 'read', call.signal);
+      fence();
+      return { status: 200, body: { id: message.id, result: this.workspace.read(context, sessionId, selection) } };
+    }
     if (message.method === 'mobile/attachments/upload') reject(403, '附件请求只能由上传入口创建');
     if (['initialize', 'initialized'].includes(message.method ?? '')) {
       const result = await this.scheduler.protocol({ context, sessionId, requestId: envelope.requestId, message }, call);
@@ -71,7 +80,7 @@ export class GatewayRpc {
         const upstream = result.message.result as Record<string, unknown>;
         return { status: 200, body: { ...result.message, result: { ...upstream,
           gateway: { ...(upstream?.gateway as object), directRequests: true, readSnapshotFallback: true,
-            ...(context.mode === 'remote' ? { eventLongPolling: true } : {}) },
+            ...(context.mode === 'remote' ? { eventLongPolling: true, ...(this.workspace ? { workspaceSnapshot: true } : {}) } : {}) },
         } } };
       }
       return { status: 200, body: result.message };

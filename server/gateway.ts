@@ -22,6 +22,7 @@ import { downloadFile } from "./file-download.js";
 import { previewVideo } from "./video-preview.js";
 import type { ModelUploadSource } from './model-upload-meter.js';
 import { parseTargetReference, TargetResolver, type ResolvedRemoteTarget } from './targets.js';
+import { RemoteWorkspace } from './remote-workspace.js';
 import { GatewayRemoteServices } from './gateway-remote-services.js';
 import { OperationScheduler } from './operation-scheduler.js';
 import { ThreadObserver } from './thread-observer.js';
@@ -205,6 +206,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
   }) : undefined;
   let restoredFollowUps: FollowUps | undefined;
   let conversationObserver: ThreadObserver | undefined;
+  const workspaceSessions = new Map<string, HttpSessions>();
   const scheduler = resolver ? new OperationScheduler({ directory: join(home, 'codex-mobile-operations'), gatewayId: (await resolver.operationContext()).gatewayId,
     directRequests: true, messagePending: (context, threadId) => restoredFollowUps?.hasPending(context, threadId) ?? false,
     gatewayCodexHome: home, upstreamUrl: options.upstreamUrl, resolver, localSessions: httpSessions, attachments,
@@ -227,6 +229,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
       const unsubscribeEvents = sessions.subscribeHosted(message => conversationObserver?.event(context as OperationContext, message));
       targetUnsubscribes.add(unsubscribeEvents);
       if (context.mode !== 'remote') return;
+      workspaceSessions.set(context.authorizationKey, sessions);
       const bundle = contextBundles.get(context.authorizationKey)!;
       bundle.unsubscribes.add(unsubscribeEvents);
       const unsubscribeMeter = bundle.meter.subscribe((threadId, usage) => sessions.publishUploadUsage(threadId, usage));
@@ -258,7 +261,17 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
     followed: (context, threadId) => context.mode === 'local' ? notifications.followedThreadIds.has(threadId) : contextBundles.get(context.authorizationKey)?.notifications.followedThreadIds.has(threadId) === true,
   }) : undefined;
   conversationObserver?.start();
-  const queuedRpc = resolver && scheduler ? new GatewayRpc(resolver, scheduler, Boolean(options.accessToken)) : undefined;
+  const workspace = resolver && scheduler ? new RemoteWorkspace({
+    resolver,
+    async projects(authorization, signal) {
+      const { context, target, assertCurrent } = authorization;
+      const bundle = await getBundle(target, context, signal, assertCurrent);
+      return bundle.services.projectState(signal, assertCurrent, true);
+    },
+    rpc: (context, message, call) => scheduler.hostedRpc(context, message, call),
+    updated: context => workspaceSessions.get(context.authorizationKey)?.publishWorkspaceUpdated(),
+  }) : undefined;
+  const queuedRpc = resolver && scheduler ? new GatewayRpc(resolver, scheduler, Boolean(options.accessToken), workspace) : undefined;
   const followUps = await FollowUps.open(home, httpSessions, scheduler && resolver ? {
     context: await resolver.operationContext(),
     sessions: context => scheduler.sessionsForTarget(context, { deadline: performance.now() + 60000 }),
@@ -1107,6 +1120,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("无法读取网关端口");
+  workspace?.start();
 
   return {
     port: address.port,
@@ -1120,6 +1134,7 @@ export async function createGateway(options: GatewayOptions): Promise<Gateway> {
       await Promise.all([...targetObservers].map(observer => observer.close()));
       await followUps.close();
       await conversationObserver?.close();
+      await workspace?.close();
       await scheduler?.close();
       await httpSessions.close();
       await Promise.all([...bundles.values()].map(async value => (await value.catch(() => undefined))?.close()));

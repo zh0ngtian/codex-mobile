@@ -14,3 +14,11 @@ export function isVisibleThread(thread: ThreadRecord) {
   }
   return true;
 }
+
+export function isThreadRunning(status: unknown) {
+  return (
+    typeof status === "object" &&
+    status !== null &&
+    (status as { type?: unknown }).type === "active"
+  );
+}

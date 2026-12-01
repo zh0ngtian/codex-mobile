@@ -21,6 +21,26 @@ export function isProjectCollapsed(keys: Set<string>, backendId: string, cwd: st
     ((keys.has(defaultCollapsed) || keys.has(projectCollapseKey(backendId, defaultCollapsed))) && !keys.has(expandedKey(backendId, cwd)));
 }
 
+export function projectExpansion(keys: Set<string>, backendId: string) {
+  const prefix = projectCollapseKey(backendId, "");
+  const defaultIsCollapsed = keys.has(defaultCollapsed) || keys.has(prefix + defaultCollapsed);
+  const exceptions: string[] = [];
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const value = key.slice(prefix.length);
+    if (!defaultIsCollapsed && value !== defaultCollapsed && !value.startsWith(expandedPrefix)) exceptions.push(value);
+    if (defaultIsCollapsed && value.startsWith(expandedPrefix)) {
+      try {
+        const cwd = decodeURIComponent(value.slice(expandedPrefix.length));
+        if (cwd && !isProjectCollapsed(keys, backendId, cwd)) exceptions.push(cwd);
+      } catch {
+        // 忽略不能还原成目录的旧记录。
+      }
+    }
+  }
+  return { defaultCollapsed: defaultIsCollapsed, exceptions };
+}
+
 export function toggleProjectCollapsedKeys(keys: Set<string>, backendId: string, cwd: string) {
   const next = new Set(keys), key = projectCollapseKey(backendId, cwd);
   if (isProjectCollapsed(keys, backendId, cwd)) {

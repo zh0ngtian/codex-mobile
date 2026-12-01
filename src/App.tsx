@@ -213,7 +213,9 @@ import {
 import {
   fetchBackendHostInfo,
   fetchBackendProjectState,
+  type BackendProjectState,
 } from "./backends/probe";
+import type { RemoteWorkspaceSnapshot } from "../server/remote-workspace";
 import type {
   BackendConfig,
   BackendRegistry,
@@ -234,6 +236,7 @@ import {
 } from "./features/threads/thread-list-model";
 import {
   projectCollapseKey,
+  projectExpansion,
   isProjectCollapsed,
   toggleProjectCollapsedKeys,
   readCollapsedProjectKeys,
@@ -737,6 +740,14 @@ function BackendWorkspace({
       pinMutationRef.current = false;
     }
   };
+  function applyDesktopPins(client: AppServerClient, data: AnyRecord[]) {
+    const ids = new Set(data.map(thread => String(thread.id)));
+    replacePinnedThreadIds(localStorage, backend.id, ids);
+    pinnedClientRef.current = client;
+    setThreads(current => applyPinnedThreadState(mergeThreadListPage(current, decorateThreads(data), new Set(current.map(thread => String(thread.id)))), ids));
+    setSearchResults(current => applyPinnedThreadState(current, ids));
+    setActive(current => current && current.isPinned !== ids.has(String(current.id)) ? { ...current, isPinned: ids.has(String(current.id)) } : current);
+  }
   async function syncDesktopPinned(client: AppServerClient): Promise<void> {
     if (client !== clientRef.current || client.signal?.aborted || pinMutationRef.current) return;
     if (pinRefreshRef.current?.client === client) return pinRefreshRef.current.promise;
@@ -750,12 +761,7 @@ function BackendWorkspace({
         throw reason;
       }
       if (client !== clientRef.current || client.signal?.aborted || revision !== pinnedRevisionRef.current) return;
-      const ids = new Set(data.map(thread => String(thread.id)));
-      replacePinnedThreadIds(localStorage, backend.id, ids);
-      pinnedClientRef.current = client;
-      setThreads(current => applyPinnedThreadState(mergeThreadListPage(current, decorateThreads(data), new Set(current.map(thread => String(thread.id)))), ids));
-      setSearchResults(current => applyPinnedThreadState(current, ids));
-      setActive(current => current && current.isPinned !== ids.has(String(current.id)) ? { ...current, isPinned: ids.has(String(current.id)) } : current);
+      applyDesktopPins(client, data);
     })().finally(() => { if (pinRefreshRef.current?.promise === promise) pinRefreshRef.current = null; });
     pinRefreshRef.current = { client, promise };
     return promise;
@@ -806,6 +812,9 @@ function BackendWorkspace({
   > | null>(null);
   const threadRefreshRef = useRef<ReturnType<typeof createLatestClientRefresh<AppServerClient>> | null>(null);
   if (!threadRefreshRef.current) threadRefreshRef.current = createLatestClientRefresh<AppServerClient>();
+  const cachedWorkspaceRefresh = useRef<ReturnType<typeof createLatestClientRefresh<AppServerClient>> | null>(null);
+  if (!cachedWorkspaceRefresh.current) cachedWorkspaceRefresh.current = createLatestClientRefresh<AppServerClient>();
+  const cachedWorkspaceRevisions = useRef<{ client?: AppServerClient; pins?: number; view?: number }>({});
   const [threadListRefreshing, setThreadListRefreshing] = useState(false);
   const [projectLoadedCounts, setProjectLoadedCounts] = useState<Record<string, number>>({});
   const decorateThreadProject = (thread: AnyRecord): AnyRecord => {
@@ -1065,11 +1074,114 @@ function BackendWorkspace({
     return () => window.removeEventListener("beforeunload", protectQueuedMessages);
   }, [queuedFollowUps.length]);
 
+  function applyProjectState(client: AppServerClient, projectState: BackendProjectState) {
+    client.projectWorktrees = projectState.projectWorktrees ?? {};
+    client.projectMembership = projectState.projectMembership;
+    setThreads(current => decorateThreads(current));
+    setSearchResults(current => decorateThreads(current));
+    setActive(current => {
+      if (!current?.id) return current;
+      const next = withProjectWorktree(current, client.projectWorktrees, client.projectMembership);
+      return next.projectCwd === current.projectCwd ? current : next;
+    });
+    const projectlessIds = mergeProjectlessThreadIds(
+      projectState.projectlessThreadIds,
+      readLocalProjectlessThreadIds(window.localStorage, backend.id),
+    );
+    setProjects(projectState.projects);
+    setProjectlessThreadIds(projectlessIds);
+    return projectlessIds;
+  }
+
+  function applyRemoteModelCatalog(data: AnyRecord[]) {
+    if (JSON.stringify(data) === JSON.stringify(modelsRef.current)) return;
+    modelsRef.current = data;
+    setModels(data);
+    writeRemoteModelCatalog(window.localStorage, settingsNamespace, data);
+    if (data.length === 0) return;
+
+    const settings = resolveNewChatModelSettings(
+      data,
+      hasStoredNewChatModelSettingsRef.current ? newChatModelSettingsRef.current : null,
+      emptyModelSettings,
+    );
+    newChatModelSettingsRef.current = settings;
+    if (hasStoredNewChatModelSettingsRef.current) {
+      writeNewChatModelSettings(window.localStorage, backend.id, settings);
+    }
+    if (!activeRef.current?.id && !restoredDraftSettingsRef.current &&
+        !sendingDraftContextsRef.current.has(draftContextGenerationRef.current)) {
+      selectedModelRef.current = settings.model;
+      selectedEffortRef.current = settings.effort;
+      selectedServiceTierRef.current = settings.serviceTier;
+      setSelectedModel(settings.model);
+      setSelectedEffort(settings.effort);
+      setSelectedServiceTier(settings.serviceTier);
+    }
+  }
+
+  function loadCachedWorkspace(client: AppServerClient) {
+    return cachedWorkspaceRefresh.current!.run(client, async () => {
+      const storage = window.localStorage;
+      const collapsed = readCollapsedProjectKeys(storage);
+      const selection = {
+        projects: projectExpansion(collapsed, backend.id),
+        prioritized: [...readLocalUnread()],
+        projectless: readLocalProjectlessThreadIds(storage, backend.id),
+      };
+      const pinRevision = pinnedRevisionRef.current;
+      try {
+        const snapshot = await client.request<RemoteWorkspaceSnapshot>("mobile/workspace/read", selection, { priority: "background-visible" });
+        if (client !== clientRef.current || client.signal.aborted) return;
+        if (snapshot.models) applyRemoteModelCatalog(snapshot.models);
+        if (snapshot.rateLimits) setRateLimits(snapshot.rateLimits);
+        if (threadRefreshRef.current!.pending(client)) return;
+        const { projectState, pins, view, summaries } = snapshot;
+        if (!projectState) return;
+        const current = cachedWorkspaceRevisions.current;
+        if (current.client !== client) {
+          current.client = client;
+          current.pins = undefined;
+          current.view = undefined;
+        }
+        const projectlessIds = applyProjectState(client, projectState);
+        if (pins && pins.revision !== current.pins) {
+          current.pins = pins.revision;
+          if (!pinMutationRef.current && pinRevision === pinnedRevisionRef.current) applyDesktopPins(client, pins.threads);
+        }
+        const latestCollapsed = readCollapsedProjectKeys(storage);
+        const expanded = [...projectState.projects, ...(projectlessIds.length ? [PROJECTLESS_GROUP_ID] : [])]
+          .filter(cwd => !isProjectCollapsed(latestCollapsed, backend.id, cwd));
+        const expandedSet = new Set(expanded);
+        const pages = view?.pages.filter(([cwd]) => expandedSet.has(cwd));
+        const settled = !!pins && summaries !== undefined && expanded.every(cwd => pages?.some(([page]) => page === cwd)) &&
+          (projectState.projects.length > 0 || projectlessIds.length > 0 || view?.ungrouped !== undefined);
+        const changedView = view && view.revision !== current.view;
+        if (changedView) current.view = view.revision;
+        if (settled) setNewChatProjectCatalogReady(true);
+        threadListLoaderRef.current!.applyWorkspace(projectlessIds, {
+          summaries,
+          view: changedView ? { pages: pages ?? [], ungrouped: view.ungrouped } : undefined,
+        }, {
+          pinnedThreadIds: [...readLocalPinned()],
+          prioritizedThreadIds: [...readPrioritizedThreadIds()],
+        }, settled);
+      } catch (reason) {
+        if (client !== clientRef.current || client.signal.aborted) return;
+        if (reason instanceof RemoteGatewayError && reason.reason === "authorization-required") setError(reason.message);
+        throw reason;
+      }
+    });
+  }
+
   async function loadThreads(
     client = clientRef.current,
     options: { silent?: boolean; background?: boolean } = {},
   ) {
     if (!client || client !== clientRef.current) return;
+    if (client.remoteWorkspaceSnapshot && (options.silent || options.background)) {
+      return loadCachedWorkspace(client);
+    }
     return threadRefreshRef.current!.run(client, async () => {
       if (client !== clientRef.current || client.signal?.aborted) return;
       setThreadListRefreshing(true);
@@ -1091,21 +1203,7 @@ function BackendWorkspace({
           if (client !== clientRef.current || client.signal?.aborted) return;
           projectCatalogReadSucceeded = true;
           directories = projectState.projects;
-          client.projectWorktrees = projectState.projectWorktrees ?? {};
-          client.projectMembership = projectState.projectMembership;
-          setThreads(current => decorateThreads(current));
-          setSearchResults(current => decorateThreads(current));
-          setActive(current => {
-            if (!current?.id) return current;
-            const next = withProjectWorktree(current, client.projectWorktrees, client.projectMembership);
-            return next.projectCwd === current.projectCwd ? current : next;
-          });
-          nextProjectlessThreadIds = mergeProjectlessThreadIds(
-            projectState.projectlessThreadIds,
-            readLocalProjectlessThreadIds(window.localStorage, backend.id),
-          );
-          setProjects(directories);
-          setProjectlessThreadIds(nextProjectlessThreadIds);
+          nextProjectlessThreadIds = applyProjectState(client, projectState);
         } catch (reason) {
           if (client !== clientRef.current || client.signal?.aborted) return;
           throw reason;
@@ -1472,6 +1570,12 @@ function BackendWorkspace({
       onNotification: (_backendId, message, source) => {
           const client = source as AppServerClient;
           const params = (message.params ?? {}) as AnyRecord;
+          if (message.method === "mobile/workspace/updated") {
+            if (!disposed && client === clientRef.current && client.remoteWorkspaceSnapshot && isClientForeground()) {
+              void loadCachedWorkspace(client).catch(() => undefined);
+            }
+            return;
+          }
           if (message.method === "mobile/events/catchup") {
             completionEventCatchUpRef.current = params.active === true;
             return;
@@ -1832,7 +1936,7 @@ function BackendWorkspace({
                 automaticTitleStreamsRef.current.delete(key);
               }
             }
-            void loadThreads(client);
+            if (!client.remoteWorkspaceSnapshot) void loadThreads(client).catch(() => undefined);
             if (searchQueryRef.current.trim()) {
               setSearchRefreshVersion((current) => current + 1);
             }
@@ -1965,7 +2069,7 @@ function BackendWorkspace({
           restoreSidechats(client);
         }
         readyClientRef.current = null;
-        if (isRemote) {
+        if (isRemote && !client.remoteWorkspaceSnapshot) {
           stopModelRefresh?.();
           stopModelRefresh = bindForegroundRefresh({
             intervalMs: REMOTE_BACKGROUND_REFRESH_MS,
@@ -1975,30 +2079,7 @@ function BackendWorkspace({
                 includeHidden: false,
               }, { priority: "background" });
               if (!isCurrent() || client !== clientRef.current || client.signal?.aborted || !Array.isArray(data)) return;
-              if (JSON.stringify(data) === JSON.stringify(modelsRef.current)) return;
-              modelsRef.current = data;
-              setModels(data);
-              writeRemoteModelCatalog(window.localStorage, settingsNamespace, data);
-              if (data.length === 0) return;
-
-              const settings = resolveNewChatModelSettings(
-                data,
-                hasStoredNewChatModelSettingsRef.current ? newChatModelSettingsRef.current : null,
-                emptyModelSettings,
-              );
-              newChatModelSettingsRef.current = settings;
-              if (hasStoredNewChatModelSettingsRef.current) {
-                writeNewChatModelSettings(window.localStorage, backend.id, settings);
-              }
-              if (!activeRef.current?.id && !restoredDraftSettingsRef.current &&
-                  !sendingDraftContextsRef.current.has(draftContextGenerationRef.current)) {
-                selectedModelRef.current = settings.model;
-                selectedEffortRef.current = settings.effort;
-                selectedServiceTierRef.current = settings.serviceTier;
-                setSelectedModel(settings.model);
-                setSelectedEffort(settings.effort);
-                setSelectedServiceTier(settings.serviceTier);
-              }
+              applyRemoteModelCatalog(data);
             },
           });
         }
@@ -2036,6 +2117,7 @@ function BackendWorkspace({
                   .catch(() => ({ config: {} })),
               ]),
               loadRateLimits: async (options) => {
+                if (client.remoteWorkspaceSnapshot) return;
                 const result = await client.request<AnyRecord>(
                   "account/rateLimits/read",
                   undefined,
@@ -3222,7 +3304,7 @@ function BackendWorkspace({
               : entry,
           ),
         );
-        void loadThreads().catch(() => undefined);
+        if (!clientRef.current?.remoteWorkspaceSnapshot) void loadThreads().catch(() => undefined);
       }
       if (draftContext === draftContextGenerationRef.current) {
         setBusy(false);

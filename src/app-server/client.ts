@@ -81,6 +81,7 @@ export class AppServerClient {
   projectMembership?: DesktopProjectMembership;
   /** Codex Mobile 网关协议；新接口失败按错误呈现，不退回逐条扫描。 */
   readonly sidebarIndex = true;
+  remoteWorkspaceSnapshot = false;
   private nextId = 1;
   private pending = new Map<number | string, PendingRequest>();
   private notificationListeners = new Set<NotificationListener>();
@@ -114,6 +115,8 @@ export class AppServerClient {
       clientInfo: { name: "codex-mobile-web", title: "Codex Mobile Web", version: "0.3.0" },
       capabilities: { experimentalApi: true },
     });
+    this.remoteWorkspaceSnapshot =
+      (result as { gateway?: { workspaceSnapshot?: boolean } } | undefined)?.gateway?.workspaceSnapshot === true;
     await this.notify("initialized", {});
     return result;
   }

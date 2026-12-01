@@ -133,7 +133,7 @@ const READ_ONLY_METHODS = new Set([
   "model/list", "account/read", "account/rateLimits/read", "config/read",
   "configRequirements/read", "skills/list", "mcpServerStatus/list",
   "fs/readFile", "mobile/turns/details", "mobile/turns/commentary",
-  "mobile/sidebar/summaries", "mobile/sidebar/projectless", "mobile/uploadUsage/read",
+  "mobile/sidebar/summaries", "mobile/sidebar/projectless", "mobile/workspace/read", "mobile/uploadUsage/read",
   "mobile/thread/observe",
 ]);
 
@@ -1645,6 +1645,10 @@ export class HttpSessions {
     const id = message.params?.threadId;
     if (message.id == null || typeof id !== 'string' || !id.trim() || id.length > 256) throw new HttpError(400, 'Invalid upload usage parameters');
     return { id: message.id, result: { usage: this.options.uploadMeter?.read(id) ?? null } };
+  }
+
+  publishWorkspaceUpdated() {
+    this.broadcastHosted({ method: "mobile/workspace/updated" });
   }
 
   publishUploadUsage(threadId: string, usage: ModelUploadUsage | null) {

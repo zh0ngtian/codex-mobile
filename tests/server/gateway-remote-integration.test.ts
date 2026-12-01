@@ -4,6 +4,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OperationQueue } from '../../server/operation-queue.js';
 import { OperationScheduler } from '../../server/operation-scheduler.js';
+import { DESKTOP_PINNED_SECTION_ID } from '../../server/desktop-thread-pins.js';
 import { GatewayRemoteServices } from '../../server/gateway-remote-services.js';
 import { HOSTED_SESSION_ID, HttpSessions } from '../../server/http-session.js';
 import { TurnChangeHistory } from '../../server/turn-change-history.js';
@@ -83,7 +84,8 @@ it('已连接远程会话的设置读取和创建对话各只获取一次完整�
       expect(await Promise.all(responses.map(response => response.json()))).toEqual(
         methods.map((method, index) => ({ id: index + 2, result: { method } })),
       );
-      expect(f.frames.filter(frame => methods.includes(frame.method)).map(frame => frame.method).sort()).toEqual([...methods].sort());
+      expect(f.frames.filter(frame => methods.includes(frame.method) && frame.params === undefined)
+        .map(frame => frame.method).sort()).toEqual([...methods].sort());
       expect(proof).toHaveBeenCalledTimes(methods.length);
       proof.mockClear();
       const created = await rpc({ id: 5, method: 'thread/start', params: { cwd: null } });
@@ -93,6 +95,88 @@ it('已连接远程会话的设置读取和创建对话各只获取一次完整�
     } finally { proof.mockRestore(); }
   } finally { await gateway.close(); }
 });
+
+it('远程工作区由网关每 30 秒更新，两次冷启动只读取同一份状态', async () => {
+  let round = 1;
+  let cwd = '';
+  const f = await gatewayRemote(message => {
+    switch (message.method) {
+      case 'threadSection/list': return { data: [{ id: DESKTOP_PINNED_SECTION_ID }], nextCursor: null };
+      case 'thread/list': return { data: message.params.cwd === cwd
+        ? [{ id: 'listed', name: `第 ${round} 轮会话`, cwd }] : [], nextCursor: null };
+      case 'thread/loaded/list': return { data: [], nextCursor: null };
+      case 'model/list': return { data: [{ model: `model-${round}` }] };
+      case 'account/rateLimits/read': return { rateLimits: { usedPercent: round } };
+    }
+  });
+  cwd = f.targetHome;
+  await writeFile(join(cwd, '.codex-global-state.json'),
+    JSON.stringify({ 'local-projects': { p: { id: 'p', rootPaths: [cwd] } } }));
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
+  const connect = (name: string) => {
+    const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+    url.search = new URLSearchParams({ mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+    const rpc = (message: unknown) => fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message }) });
+    return {
+      async initialize() {
+        const response = await rpc({ id: 1, method: 'initialize', params: { clientInfo: { name, version: '1' } } });
+        expect(await response.json()).toMatchObject({ result: { gateway: { workspaceSnapshot: true } } });
+        expect((await rpc({ method: 'initialized' })).status).toBe(200);
+      },
+      async cached() {
+        const response = await rpc({ id: 2, method: 'mobile/workspace/read', params: {
+          projects: { defaultCollapsed: true, exceptions: [cwd] }, prioritized: [], projectless: [],
+        } });
+        expect(response.status).toBe(200);
+        return (await response.json() as any).result;
+      },
+      async live() {
+        const response = await rpc({ id: 3, method: 'thread/list', params: { cwd, limit: 5, useStateDbOnly: true } });
+        return await response.json();
+      },
+    };
+  };
+  const tracked = () => f.frames.filter(frame => [
+    'command/exec', 'thread/list', 'threadSection/list', 'thread/loaded/list', 'model/list', 'account/rateLimits/read',
+  ].includes(frame.method));
+  try {
+    const first = connect('first-browser');
+    const second = connect('second-browser');
+    // 先验证没有浏览器时，网关已经更新了一轮共享状态。
+    await until(() => f.frames.some(frame => frame.method === 'account/rateLimits/read'));
+    await first.initialize();
+    await vi.waitFor(async () => expect(await first.cached()).toMatchObject({
+      projectState: { projects: [cwd] }, pins: { threads: [] }, summaries: [],
+      models: [{ model: 'model-1' }], rateLimits: { rateLimits: { usedPercent: 1 } },
+    }));
+    const firstRound = tracked().length;
+    expect(f.frames.filter(frame => frame.method === 'thread/list' && frame.params.cwd)).toHaveLength(0);
+    await second.initialize();
+    expect((await second.cached()).models).toEqual([{ model: 'model-1' }]);
+    round = 2;
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect((await first.cached()).models).toEqual([{ model: 'model-1' }]);
+    expect(tracked()).toHaveLength(firstRound);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(async () => expect(await first.cached()).toMatchObject({
+      models: [{ model: 'model-2' }], view: { pages: [[cwd, { threads: [{ id: 'listed', name: '第 2 轮会话' }] }]] },
+    }));
+    const secondRound = tracked().length;
+
+    const cold = connect('cold-browser');
+    await cold.initialize();
+    expect(await cold.cached()).toEqual(await second.cached());
+    expect(tracked()).toHaveLength(secondRound);
+    expect(f.frames.filter(frame => frame.method === 'thread/list' && frame.params.cwd)).toHaveLength(1);
+    round = 3;
+    expect(await cold.live()).toMatchObject({ result: { data: [{ name: '第 3 轮会话' }] } });
+  } finally {
+    await gateway.close();
+    vi.useRealTimers();
+  }
+}, 15000);
 
 it('无项目创建回执确认使用目标 app-server-daemon 默认目录后沿用实时差异统计', async () => {
   const projectlessId = randomUUID();

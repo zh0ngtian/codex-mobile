@@ -113,13 +113,7 @@ export function relativeTime(timestamp: number, now = Math.floor(Date.now() / 10
   return t("{count} 天", { count: Math.floor(elapsed / 86400) });
 }
 
-export function isThreadRunning(status: unknown) {
-  return (
-    typeof status === "object" &&
-    status !== null &&
-    (status as { type?: unknown }).type === "active"
-  );
-}
+export { isThreadRunning } from "../../server/thread-visibility";
 
 const toolActivityTypes = new Set([
   "commandExecution",
