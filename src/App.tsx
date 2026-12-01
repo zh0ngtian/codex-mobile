@@ -2751,7 +2751,7 @@ function BackendWorkspace({
           .request<{ data: AnyRecord[] }>("permissionProfile/list", {
             limit: 100,
             cwd: session.thread.cwd,
-          })
+          }, backend.gatewayMode === "remote" ? { priority: "background" } : undefined)
           .then((result) => {
             if (sequence === openSequenceRef.current && client === clientRef.current) {
               scopedPermissionsRef.current = { client, sequence };

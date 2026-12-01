@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpRpcTransport } from "../../src/backends/http-transport";
+import { fetchBackendProjectState } from "../../src/backends/probe";
 import { gatewayOutbox } from "../../src/backends/outbox";
 import { AppServerClient } from "../../src/app-server/client";
 
@@ -112,7 +113,7 @@ it('直连普通读取503立即失败，不查询旧operation或自动重发', a
   expect(paths).toEqual(['/api/rpc']);
 });
 
-it('Remote 同一网关只先发两个后台读取，三项前台设置仍能同时发出', async () => {
+it('Remote 网页的项目读取和对话读取共用两个后台名额，三项前台设置同时发出', async () => {
   vi.useFakeTimers();
   vi.spyOn(gatewayOutbox, 'list').mockResolvedValue([]);
   const started: string[] = [];
@@ -123,8 +124,16 @@ it('Remote 同一网关只先发两个后台读取，三项前台设置仍能同
     if (message.method === 'thread/list') await new Promise<void>(resolve => release.push(resolve));
     return new Response(JSON.stringify({ result: {} }));
   }) as typeof fetch, 'remote-foreground-settings-capacity', 'remote');
+  vi.stubGlobal("fetch", async () => {
+    started.push("/api/projects");
+    return new Response(JSON.stringify({ projects: [] }));
+  });
   await vi.advanceTimersByTimeAsync(0);
   const reads = [1, 2, 3].map(id => transport.send(JSON.stringify({ id, method: 'thread/list' }), 10000, 'background'));
+  const project = fetchBackendProjectState({
+    baseUrl: "http://device.test", token: "test", id: "another-remote-target", name: "Remote", enabled: true, order: 0, gatewayMode: "remote",
+    remoteTarget: { mode: "remote", gatewayId: "g", account: { accountId: "a", accountUserId: "u" }, target: { environmentId: "other", installationId: "i" } },
+  }, "background");
   await vi.advanceTimersByTimeAsync(0);
   try {
     expect(started).toEqual(['thread/list', 'thread/list']);
@@ -136,6 +145,7 @@ it('Remote 同一网关只先发两个后台读取，三项前台设置仍能同
     await vi.advanceTimersByTimeAsync(0);
     for (const resolve of release.splice(0)) resolve();
     await Promise.all(reads);
+    await project;
   }
 });
 

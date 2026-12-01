@@ -4,7 +4,7 @@ import { gatewayUrl, readGatewayTargets } from './gateway-route';
 import type { GatewayTarget, BackendConfig } from "./types";
 import { t } from "../i18n";
 import { backendWebSocketUrl } from "./connection-manager";
-import { httpRequestScheduler, type HttpRequestPriority } from "./http-request-scheduler";
+import { httpRequestScheduler, remoteHttpRequestScheduler, type HttpRequestPriority } from "./http-request-scheduler";
 import type { DesktopProjectMembership } from "../../server/codex-projects";
 
 export interface GatewayHostInfo {
@@ -52,7 +52,8 @@ export async function fetchBackendProjectState(
   if (signal?.aborted) cancel();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await httpRequestScheduler.run(new URL(config.baseUrl).origin, priority, controller.signal, async () => {
+    const scheduler = config.gatewayMode === "remote" ? remoteHttpRequestScheduler : httpRequestScheduler;
+    return await scheduler.run(new URL(config.baseUrl).origin, priority, controller.signal, async () => {
       timeout = setTimeout(() => controller.abort(new Error(t("{method} 请求超时", { method: "/api/projects" }))), config.gatewayMode === 'remote' ? 60_000 : 10_000);
       const response = await fetch(
         gatewayUrl(config, "/api/projects").toString(),

@@ -15,7 +15,7 @@ const execute = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Counts = { additions: number; deletions: number; source?: string };
 type Entry = { baseline?: string; cwd?: string; trusted?: boolean; completed?: boolean; counts?: Counts };
-type Thread = { cwd?: string; defaultRoot?: true; pending?: Entry; active?: string; turns: Record<string, Entry> };
+type Thread = { cwd?: string; defaultWorkspace?: true; pending?: Entry; active?: string; turns: Record<string, Entry> };
 export interface RemoteTurnChangeSource {
   session: RemoteRpcSession; commands: RemoteCommands; rollouts: RemoteRolloutSource; gatewayId: string; signal?: AbortSignal;
 }
@@ -300,6 +300,8 @@ export class TurnChangeHistory {
       try {
         const value = JSON.parse(await readFile(join(this.directory, `${threadId}.json`), "utf8"));
         if (value && value.turns && typeof value.turns === "object" && !Array.isArray(value.turns)) {
+          if (value.defaultRoot === true && value.cwd === '/') value.defaultWorkspace = true;
+          delete value.defaultRoot;
           state = { ...value, turns: Object.assign(Object.create(null), value.turns) };
         }
       } catch { /* Missing or invalid cache. */ }
@@ -374,8 +376,8 @@ export class TurnChangeHistory {
     await this.enqueue(threadId, async () => {
       const state = await this.state(threadId);
       if (!this.remote && cwd && isAbsolute(cwd)) state.cwd = cwd;
-      if (state.defaultRoot && (cwd === undefined || cwd === '/')) return;
-      if (state.defaultRoot) { delete state.defaultRoot; delete state.cwd; }
+      if (state.defaultWorkspace && (cwd === undefined || cwd === state.cwd)) return;
+      if (state.defaultWorkspace) { delete state.defaultWorkspace; delete state.cwd; }
       state.cwd ??= await this.localCwd(threadId);
       if (!state.pending) state.pending = { cwd: state.cwd, trusted: true,
         baseline: state.cwd ? await this.snapshot(state.cwd) : undefined };
@@ -387,7 +389,7 @@ export class TurnChangeHistory {
       const state = await this.state(threadId); state.pending = undefined; await this.save(threadId, state);
     });
   }
-  observe(message: { method?: string; params?: Record<string, any>; result?: unknown }, start?: { defaultRoot: true }): void {
+  observe(message: { method?: string; params?: Record<string, any>; result?: unknown }, start?: { defaultWorkspace: true }): void {
     if (!["thread/started", "turn/started", "turn/completed", "turn/diff/updated"].includes(message.method ?? "")) return;
     const params = message.params; if (!params) return;
     const threadId = params.threadId ?? params.thread?.id;
@@ -397,16 +399,16 @@ export class TurnChangeHistory {
       if (message.method === "thread/started") {
         const cwd = params.thread?.cwd ?? params.cwd;
         if (!this.remote && typeof cwd === "string" && isAbsolute(cwd)) state.cwd = cwd;
-        if (this.remote && start?.defaultRoot && cwd === '/' && params.thread?.gitInfo === null) {
-          state.cwd = cwd; state.defaultRoot = true;
+        if (this.remote && start?.defaultWorkspace && typeof cwd === "string" && this.absolute(cwd) && params.thread?.gitInfo === null) {
+          state.cwd = cwd; state.defaultWorkspace = true;
         }
       }
       const id = params.turn?.id ?? params.turnId;
       if (typeof id === "string" && id.length > 0 && id.length <= 200) {
         if (message.method === "turn/started" && !Object.hasOwn(state.turns, id)) {
-          if (!state.defaultRoot) state.cwd ??= await this.localCwd(threadId);
+          if (!state.defaultWorkspace) state.cwd ??= await this.localCwd(threadId);
           const entry = state.pending ?? { cwd: state.cwd, trusted: false,
-            baseline: !state.defaultRoot && state.cwd ? await this.snapshot(state.cwd) : undefined };
+            baseline: !state.defaultWorkspace && state.cwd ? await this.snapshot(state.cwd) : undefined };
           state.turns[id] = entry; state.pending = undefined; state.active = id;
         }
         if (message.method === "turn/diff/updated") {
@@ -441,7 +443,7 @@ export class TurnChangeHistory {
       if (validCounts(counts)) { result = counts; return; }
       const raw = countCompleteDiff(turn.diff ?? turn.liveDiff);
       if (raw) result = { ...raw, source: "live-diff" };
-      else if (!state.defaultRoot) {
+      else if (!state.defaultWorkspace) {
         state.cwd ??= await this.localCwd(threadId);
         if (state.cwd) result = await committedCounts(state.cwd, turn, (cwd, args) => this.git(cwd, args));
       }
