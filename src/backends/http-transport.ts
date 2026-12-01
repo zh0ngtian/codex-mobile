@@ -89,7 +89,6 @@ export class HttpRpcTransport extends EventTarget {
   private readonly controllers = new Set<AbortController>();
   private readonly requestLifetime = new AbortController();
   private readonly scheduler: typeof httpRequestScheduler;
-  private readonly workspaceSettingsKey = Symbol();
   private readonly seenRequests = new Set<string>();
   private readonly answeredRequests = new Set<string>();
   private latestRequests: RpcMessage[] = [];
@@ -207,10 +206,6 @@ export class HttpRpcTransport extends EventTarget {
     }
   }
 
-  prioritizeWorkspaceSettings() {
-    this.scheduler.promote(new URL(this.config.baseUrl).origin, this.workspaceSettingsKey);
-  }
-
   async send(raw: string, timeoutMs = 10_000, priority: HttpRequestPriority = "foreground", operationKey?: string): Promise<void> {
     if (this.readyState !== 1) throw new Error(t("设备尚未连接，请稍后重试"));
     const message = JSON.parse(raw) as RpcMessage;
@@ -218,15 +213,12 @@ export class HttpRpcTransport extends EventTarget {
     const approvalEpoch = !message.method ? this.epoch : undefined;
     // 同一网关的另一个设备可能正在恢复，握手不能阻断已连接设备的读取。
     if (message.method === "initialize" || message.method === "initialized") return this.sendNow(message, deadline, operationKey);
-    const promotionKey = this.config.gatewayMode === "remote" && priority === "background-visible" &&
-      (message.method === "model/list" || message.method === "permissionProfile/list" || message.method === "config/read")
-      ? this.workspaceSettingsKey : undefined;
     return this.scheduler.run(new URL(this.config.baseUrl).origin, priority, this.requestLifetime.signal,
       () => {
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error(t('{method} 请求超时', { method: message.method ?? 'HTTP' }));
         return this.sendNow(message, deadline, operationKey, approvalEpoch);
-      }, promotionKey);
+      });
   }
 
   private async sendNow(message: RpcMessage, deadline: number, operationKey?: string, approvalEpoch?: string): Promise<void> {

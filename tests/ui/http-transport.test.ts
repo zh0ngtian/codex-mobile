@@ -113,7 +113,7 @@ it('直连普通读取503立即失败，不查询旧operation或自动重发', a
   expect(paths).toEqual(['/api/rpc']);
 });
 
-it('Remote 网页的项目读取和对话读取共用两个后台名额，三项前台设置同时发出', async () => {
+it('Remote 网页的项目和对话读取共用两个后台名额，发送可在后台满载时发出', async () => {
   vi.useFakeTimers();
   vi.spyOn(gatewayOutbox, 'list').mockResolvedValue([]);
   const started: string[] = [];
@@ -137,9 +137,8 @@ it('Remote 网页的项目读取和对话读取共用两个后台名额，三项
   await vi.advanceTimersByTimeAsync(0);
   try {
     expect(started).toEqual(['thread/list', 'thread/list']);
-    const settings = ['model/list', 'permissionProfile/list', 'config/read'];
-    await Promise.all(settings.map((method, index) => transport.send(JSON.stringify({ id: 4 + index, method }))));
-    expect(started.slice(2, 5)).toEqual(settings);
+    await transport.send(JSON.stringify({ id: 4, method: 'turn/start' }));
+    expect(started.slice(2)).toEqual(['turn/start']);
   } finally {
     for (const resolve of release.splice(0)) resolve();
     await vi.advanceTimersByTimeAsync(0);

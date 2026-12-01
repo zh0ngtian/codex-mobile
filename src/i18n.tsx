@@ -501,8 +501,6 @@ const english: Record<string, string> = {
   "速度列表": "Speed options",
   "关闭错误提示": "Dismiss error",
   "正在连接": "Connecting",
-  "正在准备新会话，设置加载后将发送": "Preparing the new chat. Your message will send when settings load.",
-  "新会话设置加载超时，请重试": "New chat settings took too long to load. Please try again.",
   "正在结束": "Ending",
   "已静音": "Muted",
   "Codex 正在回复": "Codex is responding",

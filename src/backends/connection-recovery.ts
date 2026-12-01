@@ -17,17 +17,17 @@ interface ConnectionRecoveryOptions {
   reconnect: () => void | Promise<void>;
 }
 
-interface ReadOnlyThreadRefreshOptions {
+interface ForegroundRefreshOptions {
   documentTarget?: VisibilityTarget;
   refresh: (isCurrent: () => boolean) => void | Promise<void>;
   intervalMs?: number;
 }
 
-export function bindReadOnlyThreadRefresh({
+export function bindForegroundRefresh({
   documentTarget = document,
   refresh,
   intervalMs = 3_000,
-}: ReadOnlyThreadRefreshOptions) {
+}: ForegroundRefreshOptions) {
   let disposed = false;
   let refreshInFlight = false;
   const requestRefresh = () => {

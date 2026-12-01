@@ -2,8 +2,7 @@ export type HttpRequestPriority = "foreground" | "background" | "background-visi
 
 interface QueuedRequest {
   priority: HttpRequestPriority;
-  promotionKey?: symbol;
-  start(priority?: HttpRequestPriority): void;
+  start(): void;
 }
 interface OriginRequests {
   foreground: number;
@@ -16,18 +15,7 @@ export class HttpRequestScheduler {
   private readonly origins = new Map<string, OriginRequests>();
   constructor(private readonly backgroundLimit = 4) {}
 
-  promote(origin: string, promotionKey: symbol) {
-    const state = this.origins.get(origin);
-    if (!state) return;
-    for (const request of state.queued.filter(request => request.promotionKey === promotionKey)) {
-      const index = state.queued.indexOf(request);
-      if (index < 0) continue;
-      state.queued.splice(index, 1);
-      request.start("foreground");
-    }
-  }
-
-  run<T>(origin: string, priority: HttpRequestPriority, signal: AbortSignal | undefined, operation: () => Promise<T>, promotionKey?: symbol): Promise<T> {
+  run<T>(origin: string, priority: HttpRequestPriority, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     let state = this.origins.get(origin);
     if (!state) {
@@ -45,9 +33,8 @@ export class HttpRequestScheduler {
     return new Promise<T>((resolve, reject) => {
       const queued: QueuedRequest = {
         priority,
-        promotionKey,
-        start: (effectivePriority = priority) => {
-          const channel = effectivePriority === "foreground" ? "foreground" : "background";
+        start: () => {
+          const channel = priority === "foreground" ? "foreground" : "background";
           signal?.removeEventListener("abort", cancel);
           current[channel]++;
           void (async () => {

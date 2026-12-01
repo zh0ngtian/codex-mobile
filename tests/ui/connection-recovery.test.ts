@@ -1,7 +1,7 @@
 import { RemoteGatewayError } from "../../src/backends/http-transport";
 import { describe, expect, it, vi } from "vitest";
 import {
-  bindReadOnlyThreadRefresh,
+  bindForegroundRefresh,
   bindConnectionRecovery,
   reconcileBackendWorkspace,
   reconnectAndWaitUntilReady,
@@ -19,7 +19,7 @@ describe("App 前后台连接恢复", () => {
     vi.useFakeTimers();
     const documentTarget = new FakeDocument();
     const refresh = vi.fn();
-    const unbind = bindReadOnlyThreadRefresh({
+    const unbind = bindForegroundRefresh({
       documentTarget,
       refresh,
       intervalMs: 3_000,
@@ -58,7 +58,7 @@ describe("App 前后台连接恢复", () => {
           pending.complete = resolve;
         }),
     );
-    const unbind = bindReadOnlyThreadRefresh({
+    const unbind = bindForegroundRefresh({
       documentTarget,
       refresh,
       intervalMs: 3_000,

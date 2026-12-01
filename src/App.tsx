@@ -40,8 +40,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { AppServerClient, type AppServerRequestOptions, type RpcMessage } from "./app-server/client";
-import { HttpOperationPendingError, HttpRpcTransport, RemoteGatewayError, transportUuid, type HttpSyncState } from "./backends/http-transport";
+import { AppServerClient, type RpcMessage } from "./app-server/client";
+import { HttpOperationPendingError, RemoteGatewayError, transportUuid, type HttpSyncState } from "./backends/http-transport";
 import { remoteHttpRequestScheduler } from "./backends/http-request-scheduler";
 import {
   buildEditedHistoryInput,
@@ -188,6 +188,14 @@ import {
   type ModelSettingsSelection,
 } from "./ui/model-settings-preference";
 import {
+  readRemoteModelCatalog,
+  readRemotePermissionMode,
+  REMOTE_BACKGROUND_REFRESH_MS,
+  remotePermissionProfiles,
+  writeRemoteModelCatalog,
+  writeRemotePermissionMode,
+} from "./ui/remote-settings";
+import {
   assignBackendHostId,
   loadBackendRegistry,
   saveBackendRegistry,
@@ -196,7 +204,7 @@ import { BackendConnectionManager } from "./backends/connection-manager";
 import { readTransportMode, writeTransportMode, type TransportMode } from "./backends/transport-preference";
 import {
   bindConnectionRecovery,
-  bindReadOnlyThreadRefresh,
+  bindForegroundRefresh,
   reconcileBackendWorkspace,
   reconnectAndWaitUntilReady,
   requestWithUnsentReconnect,
@@ -262,6 +270,7 @@ import { t, useI18n } from "./i18n";
 import { readNotificationPreference, writeNotificationPreference, useNotificationSync, type NotificationPreference } from "./notifications/preferences";
 
 type AnyRecord = Record<string, any>;
+const emptyModelSettings: ModelSettingsSelection = { model: "", effort: null, serviceTier: null };
 
 interface AutomaticTitleState {
   status: "pending" | "saving" | "complete" | "closed";
@@ -369,6 +378,8 @@ function BackendWorkspace({
   silentRefreshVersion,
   searchQuery,
 }: BackendWorkspaceProps) {
+  const isRemote = backend.gatewayMode === "remote";
+  const settingsNamespace = transportNamespace(backend);
   const [sidechats] = useState(() => new SidechatSessions(backend.id, window.localStorage));
   const [, setSidechatRevision] = useState(0);
   const sidechatRestoredRef = useRef(false);
@@ -451,26 +462,42 @@ function BackendWorkspace({
   const { requests, approval, userAnswers } = approvalRequests;
   useEffect(() => { approvalRequests.syncAsyncQuestions(active); }, [active, approvalRequests.syncAsyncQuestions]);
   const [syncState, setSyncState] = useState<HttpSyncState | null>(null);
-  const [models, setModels] = useState<AnyRecord[]>([]);
-  const [permissionProfiles, setPermissionProfiles] = useState<AnyRecord[]>([]);
-  const [selectedModel, setSelectedModel] = useState(restoredWorkspace?.settings.model ?? "");
-  const [selectedEffort, setSelectedEffort] = useState<string | null>(restoredWorkspace?.settings.effort ?? null);
-  const [selectedServiceTier, setSelectedServiceTier] = useState<string | null>(restoredWorkspace?.settings.serviceTier ?? null);
-  const [selectedPermission, setSelectedPermission] = useState(restoredWorkspace?.settings.permissions ?? "");
+  const [models, setModels] = useState<AnyRecord[]>(() =>
+    isRemote ? readRemoteModelCatalog(window.localStorage, settingsNamespace) : [],
+  );
+  const [permissionProfiles, setPermissionProfiles] = useState<AnyRecord[]>(() =>
+    isRemote ? remotePermissionProfiles : [],
+  );
+  const [initialNewChatModelSettings] = useState(() =>
+    readNewChatModelSettings(window.localStorage, backend.id),
+  );
+  const [initialRemoteModelSettings] = useState(() =>
+    isRemote ? (models.length
+      ? resolveNewChatModelSettings(models, initialNewChatModelSettings, emptyModelSettings)
+      : initialNewChatModelSettings) : null,
+  );
+  const [initialRemotePermissionMode] = useState(() =>
+    isRemote ? readRemotePermissionMode(window.localStorage, settingsNamespace) : null,
+  );
+  const remoteNewChatPermissionModeRef = useRef(initialRemotePermissionMode);
+  const initialSettings = restoredWorkspace?.settings ?? initialRemoteModelSettings;
+  const [selectedModel, setSelectedModel] = useState(initialSettings?.model ?? "");
+  const [selectedEffort, setSelectedEffort] = useState<string | null>(initialSettings?.effort ?? null);
+  const [selectedServiceTier, setSelectedServiceTier] = useState<string | null>(initialSettings?.serviceTier ?? null);
+  const [selectedPermission, setSelectedPermission] = useState(
+    restoredWorkspace?.settings.permissions ?? initialRemotePermissionMode?.permissions ?? "",
+  );
   const [selectedApprovalPolicy, setSelectedApprovalPolicy] =
-    useState<ApprovalPolicy>(restoredWorkspace?.settings.approvalPolicy ?? "on-request");
+    useState<ApprovalPolicy>(restoredWorkspace?.settings.approvalPolicy ?? initialRemotePermissionMode?.approvalPolicy ?? "on-request");
   const [selectedApprovalsReviewer, setSelectedApprovalsReviewer] =
-    useState<ApprovalsReviewer>(restoredWorkspace?.settings.approvalsReviewer ?? "user");
+    useState<ApprovalsReviewer>(restoredWorkspace?.settings.approvalsReviewer ?? initialRemotePermissionMode?.approvalsReviewer ?? "user");
   useEffect(() => {
     draftContentVersionRef.current += 1;
     setDraftSaveStatus("");
   }, [draft, draftImages, draftFiles, active?.cwd, selectedModel, selectedEffort,
     selectedServiceTier, selectedPermission, selectedApprovalPolicy, selectedApprovalsReviewer]);
-  const [initialNewChatModelSettings] = useState(() =>
-    readNewChatModelSettings(window.localStorage, backend.id),
-  );
   const [newChatPermissionMode, setNewChatPermissionMode] =
-    useState<PermissionMode | null>(null);
+    useState<PermissionMode | null>(restoredWorkspace ? null : initialRemotePermissionMode);
   const [activeSettingsSynchronized, setActiveSettingsSynchronized] =
     useState(true);
   const [activeThreadAccessMode, setActiveThreadAccessMode] =
@@ -507,14 +534,6 @@ function BackendWorkspace({
   const clientRef = useRef<AppServerClient | null>(null);
   const projectlessLoadRef = useRef<{ client: AppServerClient; pending: boolean } | null>(null);
   const readyClientRef = useRef<AppServerClient | null>(null);
-  const [newChatSettingsClient, setNewChatSettingsClient] = useState<AppServerClient | null>(null);
-  const pendingNewChatSendRef = useRef<{
-    client: AppServerClient;
-    isCurrent: () => boolean;
-    finish: (reason?: string) => void;
-    send: (sendCurrent: typeof sendMessage) => void;
-  } | null>(null);
-  const workspaceWriteReconnectsRef = useRef(0);
   const pinnedClientRef = useRef<AppServerClient | null>(null);
   const pinnedRevisionRef = useRef(0);
   const pinMutationRef = useRef(false);
@@ -526,13 +545,11 @@ function BackendWorkspace({
   const pendingNewChatProjectRef = useRef<number | null>(null);
   const activeRef = useRef<AnyRecord | null>(active);
   const threadsRef = useRef<AnyRecord[]>([]);
-  const modelsRef = useRef<AnyRecord[]>([]);
+  const modelsRef = useRef<AnyRecord[]>(models);
   const selectedModelRef = useRef("");
   const selectedEffortRef = useRef<string | null>(null);
   const selectedServiceTierRef = useRef<string | null>(null);
   const conversationVisibleRef = useRef(conversationVisible);
-  const releaseWorkspaceSettingsRef = useRef<(() => void) | null>(null);
-  const hasConversation = active !== null;
   const foregroundRecoveryActiveRef = useRef(foregroundRecoveryActive);
   const activeThreadTargetRef = useRef<string | null>(null);
   const openSequenceRef = useRef(0);
@@ -558,7 +575,7 @@ function BackendWorkspace({
   const earlyOperationConfirmationsRef = useRef(new Map<string, RpcMessage>());
   const [pendingOperationIds, setPendingOperationIds] = useState<string[]>([]);
   const newChatModelSettingsRef = useRef<ModelSettingsSelection | null>(
-    initialNewChatModelSettings,
+    initialRemoteModelSettings ?? initialNewChatModelSettings,
   );
   const hasStoredNewChatModelSettingsRef = useRef(
     initialNewChatModelSettings !== null,
@@ -908,8 +925,7 @@ function BackendWorkspace({
 
   useEffect(() => {
     conversationVisibleRef.current = conversationVisible;
-    if (conversationVisible && hasConversation) releaseWorkspaceSettingsRef.current?.();
-  }, [conversationVisible, hasConversation]);
+  }, [conversationVisible]);
 
   useEffect(() => {
     foregroundRecoveryActiveRef.current = foregroundRecoveryActive;
@@ -1276,7 +1292,7 @@ function BackendWorkspace({
       !conversationVisible ||
       conversationLoadState !== "ready"
     ) return;
-    return bindReadOnlyThreadRefresh({
+    return bindForegroundRefresh({
       refresh: async (isCurrent) => {
         const client = clientRef.current;
         if (client) await reconcileActiveThread(client, isCurrent);
@@ -1402,6 +1418,7 @@ function BackendWorkspace({
     invalidateUploadUsage();
     setSyncState(null);
     let retryWorkspaceBootstrap: (() => void) | undefined;
+    let stopModelRefresh: (() => void) | undefined;
     let manager: BackendConnectionManager;
     manager = new BackendConnectionManager({
       onConnection: (_backendId, status, connectionError) => {
@@ -1411,8 +1428,8 @@ function BackendWorkspace({
         if (status === "connecting" || status === "offline") {
           retryWorkspaceBootstrap = undefined;
           failedRemoteThreadDetailRef.current = null;
-          releaseWorkspaceSettingsRef.current?.();
-          pendingNewChatSendRef.current?.finish(t("设备尚未连接，请稍后重试"));
+          stopModelRefresh?.();
+          stopModelRefresh = undefined;
           invalidateUploadUsage();
           projectlessLoadRef.current = null;
           setLoadingProjectCwd((current) => current === PROJECTLESS_GROUP_ID ? "" : current);
@@ -1948,20 +1965,43 @@ function BackendWorkspace({
           restoreSidechats(client);
         }
         readyClientRef.current = null;
-        const settingsNeeded = workspaceWriteReconnectsRef.current > 0 ||
-          (conversationVisibleRef.current && activeRef.current !== null);
-        const waitForSettings = backend.gatewayMode === "remote" && !settingsNeeded
-          ? new Promise<void>(resolve => {
-              releaseWorkspaceSettingsRef.current = () => {
-                releaseWorkspaceSettingsRef.current = null;
-                resolve();
-              };
-            }).then(() => {
-              if (disposed || client !== clientRef.current || client.signal?.aborted) {
-                throw new DOMException("Workspace connection changed", "AbortError");
+        if (isRemote) {
+          stopModelRefresh?.();
+          stopModelRefresh = bindForegroundRefresh({
+            intervalMs: REMOTE_BACKGROUND_REFRESH_MS,
+            refresh: async isCurrent => {
+              const { data } = await client.request<{ data: AnyRecord[] }>("model/list", {
+                limit: 100,
+                includeHidden: false,
+              }, { priority: "background" });
+              if (!isCurrent() || client !== clientRef.current || client.signal?.aborted || !Array.isArray(data)) return;
+              if (JSON.stringify(data) === JSON.stringify(modelsRef.current)) return;
+              modelsRef.current = data;
+              setModels(data);
+              writeRemoteModelCatalog(window.localStorage, settingsNamespace, data);
+              if (data.length === 0) return;
+
+              const settings = resolveNewChatModelSettings(
+                data,
+                hasStoredNewChatModelSettingsRef.current ? newChatModelSettingsRef.current : null,
+                emptyModelSettings,
+              );
+              newChatModelSettingsRef.current = settings;
+              if (hasStoredNewChatModelSettingsRef.current) {
+                writeNewChatModelSettings(window.localStorage, backend.id, settings);
               }
-            })
-          : undefined;
+              if (!activeRef.current?.id && !restoredDraftSettingsRef.current &&
+                  !sendingDraftContextsRef.current.has(draftContextGenerationRef.current)) {
+                selectedModelRef.current = settings.model;
+                selectedEffortRef.current = settings.effort;
+                selectedServiceTierRef.current = settings.serviceTier;
+                setSelectedModel(settings.model);
+                setSelectedEffort(settings.effort);
+                setSelectedServiceTier(settings.serviceTier);
+              }
+            },
+          });
+        }
         const workspaceResumeSnapshot = {
           threadId: activeRef.current?.id
             ? String(activeRef.current.id)
@@ -1970,158 +2010,144 @@ function BackendWorkspace({
         };
         const initializeWorkspace = async () => {
           try {
-            if (!disposed && manager.client(backend.id) === source) {
-            const [modelResult, permissionResult, configResult] =
-              await runWorkspaceBootstrap({
-                loadThreads: () => loadThreads(client, { background: true }).finally(() => {
-                  if (!disposed && client === clientRef.current && !client.signal?.aborted) setRefreshing(false);
-                }),
-                waitForSettings,
-                loadSettings: (bootstrapOptions) => {
-                  const waiting = pendingNewChatSendRef.current;
-                  const options: AppServerRequestOptions = waiting?.client === client && waiting.isCurrent()
-                    ? { ...bootstrapOptions, priority: "foreground" } : bootstrapOptions;
-                  return Promise.all([
-                    client.request<{ data: AnyRecord[] }>("model/list", {
-                      limit: 100,
-                      includeHidden: false,
-                    }, options),
-                    client.request<{ data: Array<{ id: string; allowed?: boolean }> }>(
-                      "permissionProfile/list",
-                      {
-                        limit: 100,
-                        cwd: null,
-                      },
-                      options,
-                    ),
-                    client
-                      .request<{ config: AnyRecord }>("config/read", {
-                        cwd: null,
-                        includeLayers: false,
-                      }, options)
-                      .catch(() => ({ config: {} })),
-                  ]);
-                },
-                loadRateLimits: async (options) => {
-                  const result = await client.request<AnyRecord>(
-                    "account/rateLimits/read",
-                    undefined,
-                    options,
-                  );
-                  if (
-                    !disposed &&
-                    manager.client(backend.id) === source
-                  ) {
-                    setRateLimits(result);
-                  }
-                },
-              });
             if (disposed || manager.client(backend.id) !== source) return;
-            const availableProfiles = permissionResult.data.filter(
-              (profile) => profile.allowed,
-            );
-            const config = (configResult.config ?? {}) as AnyRecord;
-            const configuredModel =
-              config.model ||
-              modelResult.data.find((model) => model.isDefault)?.model ||
-              modelResult.data[0]?.model ||
-              "";
-            const configuredCatalog = modelResult.data.find(
-              (model) => model.model === configuredModel,
-            );
-            const normalized = normalizeModelSettings(
-              configuredCatalog,
-              config.model_reasoning_effort,
-              config.service_tier,
-            );
-            const configuredModelSettings = {
-              model: configuredModel,
-              effort: normalized.effort,
-              serviceTier: normalized.serviceTier,
-            };
-            const newChatModelSettings = resolveNewChatModelSettings(
-              modelResult.data,
-              hasStoredNewChatModelSettingsRef.current
-                ? newChatModelSettingsRef.current
-                : null,
-              configuredModelSettings,
-            );
-            newChatModelSettingsRef.current = newChatModelSettings;
-            if (hasStoredNewChatModelSettingsRef.current) {
-              writeNewChatModelSettings(
-                window.localStorage,
-                backend.id,
-                newChatModelSettings,
-              );
-            }
-            const sandboxProfileId =
-              config.sandbox_mode === "workspace-write"
-                ? ":workspace"
-                : typeof config.sandbox_mode === "string"
-                  ? `:${config.sandbox_mode}`
-                  : "";
-            const configuredPermission =
-              availableProfiles.find((profile) => profile.id === sandboxProfileId)
-                ?.id ||
-              availableProfiles.find((profile) => profile.id === ":workspace")?.id ||
-              availableProfiles.find((profile) => profile.id === ":read-only")?.id ||
-              availableProfiles[0]?.id ||
-              "";
-            const firstSettingsLoad = modelsRef.current.length === 0;
-            setModels(modelResult.data);
-            modelsRef.current = modelResult.data;
-            const openedAnotherThread = !!activeRef.current?.id && openSequenceRef.current !== workspaceResumeSnapshot.openSequence;
-            const scopedPermissions = scopedPermissionsRef.current;
-            if (scopedPermissions?.client !== client || scopedPermissions.sequence !== openSequenceRef.current) {
-              setPermissionProfiles(availableProfiles);
-            }
-            if (!activeRef.current?.id && !restoredDraftSettingsRef.current) {
-              selectedModelRef.current = newChatModelSettings.model;
-              selectedEffortRef.current = newChatModelSettings.effort;
-              selectedServiceTierRef.current = newChatModelSettings.serviceTier;
-              setSelectedModel(newChatModelSettings.model);
-              setSelectedEffort(newChatModelSettings.effort);
-              setSelectedServiceTier(newChatModelSettings.serviceTier);
-            } else {
-              const activeModel = modelResult.data.find(
-                (model) => model.model === selectedModelRef.current,
-              );
-              if (activeModel) {
-                const normalizedActiveSettings = normalizeModelSettings(
-                  activeModel,
-                  selectedEffortRef.current,
-                  selectedServiceTierRef.current,
+            const settings = await runWorkspaceBootstrap({
+              loadThreads: () => loadThreads(client, { background: true }).finally(() => {
+                if (!disposed && client === clientRef.current && !client.signal?.aborted) setRefreshing(false);
+              }),
+              loadSettings: (options) => isRemote ? Promise.resolve(null) : Promise.all([
+                client.request<{ data: AnyRecord[] }>("model/list", {
+                  limit: 100,
+                  includeHidden: false,
+                }, options),
+                client.request<{ data: Array<{ id: string; allowed?: boolean }> }>(
+                  "permissionProfile/list",
+                  {
+                    limit: 100,
+                    cwd: null,
+                  },
+                  options,
+                ),
+                client
+                  .request<{ config: AnyRecord }>("config/read", {
+                    cwd: null,
+                    includeLayers: false,
+                  }, options)
+                  .catch(() => ({ config: {} })),
+              ]),
+              loadRateLimits: async (options) => {
+                const result = await client.request<AnyRecord>(
+                  "account/rateLimits/read",
+                  undefined,
+                  options,
                 );
-                selectedEffortRef.current = normalizedActiveSettings.effort;
-                selectedServiceTierRef.current =
-                  normalizedActiveSettings.serviceTier;
-                setSelectedEffort(normalizedActiveSettings.effort);
-                setSelectedServiceTier(normalizedActiveSettings.serviceTier);
+                if (
+                  !disposed &&
+                  manager.client(backend.id) === source
+                ) {
+                  setRateLimits(result);
+                }
+              },
+            });
+            if (disposed || manager.client(backend.id) !== source) return;
+            if (settings) {
+              const [modelResult, permissionResult, configResult] = settings;
+              const availableProfiles = permissionResult.data.filter(
+                (profile) => profile.allowed,
+              );
+              const config = (configResult.config ?? {}) as AnyRecord;
+              const configuredModel =
+                config.model ||
+                modelResult.data.find((model) => model.isDefault)?.model ||
+                modelResult.data[0]?.model ||
+                "";
+              const configuredCatalog = modelResult.data.find(
+                (model) => model.model === configuredModel,
+              );
+              const normalized = normalizeModelSettings(
+                configuredCatalog,
+                config.model_reasoning_effort,
+                config.service_tier,
+              );
+              const configuredModelSettings = {
+                model: configuredModel,
+                effort: normalized.effort,
+                serviceTier: normalized.serviceTier,
+              };
+              const newChatModelSettings = resolveNewChatModelSettings(
+                modelResult.data,
+                hasStoredNewChatModelSettingsRef.current
+                  ? newChatModelSettingsRef.current
+                  : null,
+                configuredModelSettings,
+              );
+              newChatModelSettingsRef.current = newChatModelSettings;
+              if (hasStoredNewChatModelSettingsRef.current) {
+                writeNewChatModelSettings(
+                  window.localStorage,
+                  backend.id,
+                  newChatModelSettings,
+                );
               }
-            }
-            // 状态updater可能延后执行，保留本轮恢复语义，不读取随后消费的ref。
-            const restoringDraftSettings = restoredDraftSettingsRef.current !== null;
-            const deferredNewChatMode = waitForSettings && firstSettingsLoad && activeRef.current && !activeRef.current.id &&
-                !restoringDraftSettings && openSequenceRef.current !== workspaceResumeSnapshot.openSequence
-              ? defaultNewChatPermissionMode(availableProfiles)
-              : null;
-            if (deferredNewChatMode) {
-              setNewChatPermissionMode(deferredNewChatMode);
-              setSelectedPermission(deferredNewChatMode.permissions);
-              setSelectedApprovalPolicy(deferredNewChatMode.approvalPolicy);
-              setSelectedApprovalsReviewer(deferredNewChatMode.approvalsReviewer);
-            } else if (!openedAnotherThread) {
-              setSelectedPermission((current) => current || configuredPermission);
-              setSelectedApprovalPolicy(
-                (current) =>
-                  restoringDraftSettings ? current : config.approval_policy ||
-                  (configuredPermission === ":danger-full-access"
-                    ? "never"
-                    : current),
-              );
-              setSelectedApprovalsReviewer(
-                (current) => restoringDraftSettings ? current : config.approvals_reviewer || current,
-              );
+              const sandboxProfileId =
+                config.sandbox_mode === "workspace-write"
+                  ? ":workspace"
+                  : typeof config.sandbox_mode === "string"
+                    ? `:${config.sandbox_mode}`
+                    : "";
+              const configuredPermission =
+                availableProfiles.find((profile) => profile.id === sandboxProfileId)
+                  ?.id ||
+                availableProfiles.find((profile) => profile.id === ":workspace")?.id ||
+                availableProfiles.find((profile) => profile.id === ":read-only")?.id ||
+                availableProfiles[0]?.id ||
+                "";
+              setModels(modelResult.data);
+              modelsRef.current = modelResult.data;
+              const openedAnotherThread = !!activeRef.current?.id && openSequenceRef.current !== workspaceResumeSnapshot.openSequence;
+              const scopedPermissions = scopedPermissionsRef.current;
+              if (scopedPermissions?.client !== client || scopedPermissions.sequence !== openSequenceRef.current) {
+                setPermissionProfiles(availableProfiles);
+              }
+              if (!activeRef.current?.id && !restoredDraftSettingsRef.current) {
+                selectedModelRef.current = newChatModelSettings.model;
+                selectedEffortRef.current = newChatModelSettings.effort;
+                selectedServiceTierRef.current = newChatModelSettings.serviceTier;
+                setSelectedModel(newChatModelSettings.model);
+                setSelectedEffort(newChatModelSettings.effort);
+                setSelectedServiceTier(newChatModelSettings.serviceTier);
+              } else {
+                const activeModel = modelResult.data.find(
+                  (model) => model.model === selectedModelRef.current,
+                );
+                if (activeModel) {
+                  const normalizedActiveSettings = normalizeModelSettings(
+                    activeModel,
+                    selectedEffortRef.current,
+                    selectedServiceTierRef.current,
+                  );
+                  selectedEffortRef.current = normalizedActiveSettings.effort;
+                  selectedServiceTierRef.current =
+                    normalizedActiveSettings.serviceTier;
+                  setSelectedEffort(normalizedActiveSettings.effort);
+                  setSelectedServiceTier(normalizedActiveSettings.serviceTier);
+                }
+              }
+              // 状态updater可能延后执行，保留本轮恢复语义，不读取随后消费的ref。
+              const restoringDraftSettings = restoredDraftSettingsRef.current !== null;
+              if (!openedAnotherThread) {
+                setSelectedPermission((current) => current || configuredPermission);
+                setSelectedApprovalPolicy(
+                  (current) =>
+                    restoringDraftSettings ? current : config.approval_policy ||
+                    (configuredPermission === ":danger-full-access"
+                      ? "never"
+                      : current),
+                );
+                setSelectedApprovalsReviewer(
+                  (current) => restoringDraftSettings ? current : config.approvals_reviewer || current,
+                );
+              }
             }
             const currentThread = activeRef.current;
             if (
@@ -2143,7 +2169,7 @@ function BackendWorkspace({
                 })
               ) {
                 const resumedSettings = normalizeModelSettings(
-                  modelResult.data.find(
+                  modelsRef.current.find(
                     (model) => model.model === resumed.model,
                   ),
                   resumed.reasoningEffort,
@@ -2190,9 +2216,7 @@ function BackendWorkspace({
             }
             if (!disposed && manager.client(backend.id) === source) {
               readyClientRef.current = client;
-              if (backend.gatewayMode === "remote") setNewChatSettingsClient(client);
             }
-          }
           } catch (reason) {
             if (
               !disposed &&
@@ -2243,8 +2267,7 @@ function BackendWorkspace({
     });
     return () => {
       disposed = true;
-      releaseWorkspaceSettingsRef.current?.();
-      pendingNewChatSendRef.current?.finish();
+      stopModelRefresh?.();
       uploadUsageGenerationRef.current++;
       unbindConnectionRecovery();
       manager.close();
@@ -2255,7 +2278,7 @@ function BackendWorkspace({
       projectlessLoadRef.current = null;
       readyClientRef.current = null;
     };
-  }, [backend.baseUrl, backend.id, backend.token, backend.transportMode]);
+  }, [backend.baseUrl, backend.id, backend.token, backend.transportMode, isRemote, settingsNamespace]);
 
   function invalidateImageReads() {
     imageReadGenerationRef.current.invalidate();
@@ -2486,7 +2509,6 @@ function BackendWorkspace({
   function resetDraftContext() {
     checkpointThreadSettingsRef.current = null;
     draftContextGenerationRef.current += 1;
-    pendingNewChatSendRef.current?.finish();
     savedDraftRef.current = undefined;
     restoredDraftSettingsRef.current = null;
     draftSavingRef.current = false;
@@ -2754,12 +2776,12 @@ function BackendWorkspace({
       setConversationLoadError("");
       markLoadProfile(threadId, 'state-updated');
 
-      if (session.thread.cwd) {
+      if (!isRemote && session.thread.cwd) {
         void client
           .request<{ data: AnyRecord[] }>("permissionProfile/list", {
             limit: 100,
             cwd: session.thread.cwd,
-          }, backend.gatewayMode === "remote" ? { priority: "background" } : undefined)
+          })
           .then((result) => {
             if (sequence === openSequenceRef.current && client === clientRef.current) {
               scopedPermissionsRef.current = { client, sequence };
@@ -2921,28 +2943,19 @@ function BackendWorkspace({
     params: unknown,
     options: { operationKey?: string } = {},
   ) {
-    let reconnecting = false;
-    try {
-      return await requestWithUnsentReconnect({
-        client,
-        request: (candidate) => candidate.request<T>(method, params, options),
-        reconnect: () => {
-          const manager = connectionManagerRef.current;
-          if (!manager) {
-            throw new Error(t("设备尚未连接，请稍后重试"));
-          }
-          if (!reconnecting) {
-            reconnecting = true;
-            workspaceWriteReconnectsRef.current++;
-          }
-          readyClientRef.current = null;
-          manager.reconnect(backend.id);
-        },
-        readyClient: () => readyClientRef.current,
-      });
-    } finally {
-      if (reconnecting) workspaceWriteReconnectsRef.current--;
-    }
+    return requestWithUnsentReconnect({
+      client,
+      request: (candidate) => candidate.request<T>(method, params, options),
+      reconnect: () => {
+        const manager = connectionManagerRef.current;
+        if (!manager) {
+          throw new Error(t("设备尚未连接，请稍后重试"));
+        }
+        readyClientRef.current = null;
+        manager.reconnect(backend.id);
+      },
+      readyClient: () => readyClientRef.current,
+    });
   }
 
   function syncStartedThreadSettings(started: AnyRecord) {
@@ -3006,6 +3019,7 @@ function BackendWorkspace({
         pendingFiles.map((file) => uploadFile(backend, file.file, undefined, { sourceId: file.id })),
       );
       const shouldSendSettings = !thread?.id || activeSettingsSynchronized;
+      const shouldSendServiceTier = !isRemote || Boolean(selectedModel);
       const effectivePermission =
         !thread?.id && newChatPermissionMode
           ? newChatPermissionMode.permissions
@@ -3030,7 +3044,7 @@ function BackendWorkspace({
         }>(client, "thread/start", {
           cwd: thread?.cwd ?? null,
           ...(selectedModel ? { model: selectedModel } : {}),
-          serviceTier: effectiveSelectedServiceTier,
+          ...(shouldSendServiceTier ? { serviceTier: effectiveSelectedServiceTier } : {}),
           ...(effectivePermission ? { permissions: effectivePermission } : {}),
           approvalPolicy: effectiveApprovalPolicy,
           approvalsReviewer: effectiveApprovalsReviewer,
@@ -3115,7 +3129,7 @@ function BackendWorkspace({
         ...(shouldSendSettings && selectedEffort
           ? { effort: selectedEffort }
           : {}),
-        ...(shouldSendSettings
+        ...(shouldSendSettings && shouldSendServiceTier
           ? { serviceTier: effectiveSelectedServiceTier }
           : {}),
         ...(shouldSendSettings && effectivePermission
@@ -3239,9 +3253,6 @@ function BackendWorkspace({
   }
 
   async function sendMessage(throwOnFailure = false) {
-    const waiting = pendingNewChatSendRef.current;
-    if (waiting?.isCurrent()) return false;
-    waiting?.finish();
     if (draftSavingRef.current || (active?.id && activeThreadAccessMode !== "interactive")) return false;
     const text = currentDraftRef.current.text.trim();
     const pendingQuotes = [...quotesRef.current];
@@ -3266,47 +3277,6 @@ function BackendWorkspace({
     }
     const draftContext = draftContextGenerationRef.current;
     const threadId = String(activeRef.current?.id ?? "");
-    if (!threadId && backend.gatewayMode === "remote" &&
-        (readyClientRef.current !== clientRef.current || newChatSettingsClient !== clientRef.current)) {
-      const client = clientRef.current;
-      const originalDraft = currentDraftRef.current;
-      const cwd = activeRef.current?.cwd;
-      const notice = t("正在准备新会话，设置加载后将发送");
-      const isCurrent = () => clientRef.current === client && !client.signal?.aborted &&
-        conversationVisibleRef.current && draftContextGenerationRef.current === draftContext &&
-        !activeRef.current?.id && activeRef.current?.cwd === cwd &&
-        currentDraftRef.current.text === originalDraft.text && currentDraftRef.current.images === originalDraft.images &&
-        currentDraftRef.current.files === originalDraft.files && draftInputRevisionRef.current === inputRevision &&
-        quotesRef.current.length === pendingQuotes.length &&
-        quotesRef.current.every((quote, index) => quote === pendingQuotes[index]);
-      setNotice(notice);
-      return new Promise<boolean>((resolve, reject) => {
-        const clear = () => {
-          clearTimeout(timer);
-          pendingNewChatSendRef.current = null;
-          setNotice(current => current === notice ? "" : current);
-        };
-        const finish = (reason?: string) => {
-          clear();
-          if (reason && throwOnFailure) reject(new Error(reason));
-          else {
-            if (reason) setError(reason);
-            resolve(false);
-          }
-        };
-        const timer = setTimeout(() => finish(t("新会话设置加载超时，请重试")), 60_000);
-        pendingNewChatSendRef.current = { client, isCurrent, finish, send: sendCurrent => {
-          clear();
-          void sendCurrent(throwOnFailure).then(resolve, reject);
-        } };
-        const manager = connectionManagerRef.current;
-        if (manager?.client(backend.id) === client) {
-          const socket = manager.socket(backend.id);
-          if (socket instanceof HttpRpcTransport) socket.prioritizeWorkspaceSettings();
-        }
-        releaseWorkspaceSettingsRef.current?.();
-      });
-    }
     if (sidechats.get(threadId)) {
       if (sendingDraftContextsRef.current.has(draftContext)) return false;
       sendingDraftContextsRef.current.add(draftContext);
@@ -3500,16 +3470,6 @@ function BackendWorkspace({
       sendingDraftContextsRef.current.delete(draftContext);
     });
   }
-
-  useEffect(() => {
-    const waiting = pendingNewChatSendRef.current;
-    if (!waiting) return;
-    if (!waiting.isCurrent()) {
-      waiting.finish();
-    } else if (newChatSettingsClient === waiting.client && readyClientRef.current === waiting.client) {
-      waiting.send(sendMessage);
-    }
-  });
 
   function beginHistoricalMessageEdit(target: HistoricalMessageEditTarget) {
     const thread = activeRef.current;
@@ -4442,7 +4402,13 @@ function BackendWorkspace({
     setSelectedPermission(mode.permissions);
     setSelectedApprovalPolicy(mode.approvalPolicy);
     setSelectedApprovalsReviewer(mode.approvalsReviewer);
-    if (!active?.id) setNewChatPermissionMode(mode);
+    if (!active?.id) {
+      setNewChatPermissionMode(mode);
+      if (isRemote) {
+        remoteNewChatPermissionModeRef.current = mode;
+        writeRemotePermissionMode(window.localStorage, settingsNamespace, modeId);
+      }
+    }
     setPicker(null);
   };
   const replyToRequest = async (result: unknown) => {
@@ -4512,8 +4478,9 @@ function BackendWorkspace({
     // 项目目录仍在加载时，等首次目录/会话读取完成再确认保存项目是否存在。
     pendingNewChatProjectRef.current = !savedDraft && typeof cwd !== "string" && !newChatProjectCatalogReady
       ? draftContextGenerationRef.current : null;
-    const defaultPermissionMode =
-      defaultNewChatPermissionMode(
+    const defaultPermissionMode = isRemote
+      ? remoteNewChatPermissionModeRef.current
+      : defaultNewChatPermissionMode(
         permissionProfiles as Array<{ id: string; allowed?: boolean }>,
       );
     setOpeningThreadId("");
@@ -4574,7 +4541,6 @@ function BackendWorkspace({
     };
     activeRef.current = nextActive;
     setActive(nextActive);
-    releaseWorkspaceSettingsRef.current?.();
   };
 
   const chooseNewChatProject = (cwd: string) => {
@@ -5363,7 +5329,7 @@ function ConfiguredApp({
         } catch { /* 授权或目录不可读时保留原目标，不改为另一台机器。 */ }
       }
     };
-    void refresh(); const timer = setInterval(() => { void refresh(); }, 60000);
+    void refresh(); const timer = setInterval(() => { void refresh(); }, REMOTE_BACKGROUND_REFRESH_MS);
     return () => { cancelled = true; clearInterval(timer); };
   }, [registry.backends]);
 
