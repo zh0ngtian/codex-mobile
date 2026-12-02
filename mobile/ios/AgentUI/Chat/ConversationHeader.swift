@@ -53,16 +53,18 @@ struct ConversationHeader: ViewModifier {
                             .frame(width: 44, height: 44)
                             .accessibilityLabel(preferences.text("新建对话", "New conversation"))
                             .accessibilityIdentifier("header.newConversation")
-                        Menu {
-                            if let conversationID { ConversationMenuActions(conversationID: conversationID) }
-                            else {
+                        if let conversationID {
+                            ConversationMenuButton(conversationID: conversationID)
+                                .frame(width: 44, height: 44)
+                        } else {
+                            Menu {
                                 Button(preferences.text("保存草稿", "Save draft"), systemImage: "square.and.arrow.down") { _ = session.saveDraft() }
                                     .disabled(!session.canSaveDraft)
-                            }
-                        } label: { Image(systemName: "ellipsis").fontWeight(.regular).frame(width: 16, height: 16) }
-                        .frame(width: 44, height: 44)
-                        .accessibilityLabel(preferences.text("会话操作", "Conversation actions"))
-                        .accessibilityIdentifier("conversation.actions")
+                            } label: { Image(systemName: "ellipsis").fontWeight(.regular).frame(width: 16, height: 16) }
+                                .frame(width: 44, height: 44)
+                                .accessibilityLabel(preferences.text("会话操作", "Conversation actions"))
+                                .accessibilityIdentifier("conversation.actions")
+                        }
                     }
                     .font(.system(size: 16, weight: .regular))
                     .buttonStyle(.plain)

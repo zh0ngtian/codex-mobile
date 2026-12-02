@@ -398,9 +398,30 @@ final class AgentConversationFixture {
         if ProcessInfo.processInfo.arguments.contains("--agent-mermaid-fixture") {
             value.messages = [NativeMessage(id: "mermaid-answer", role: "assistant", text: "```mermaid\nflowchart TD\n A[开始] --> B[完成]\n```", turnId: "fixture-turn", phase: "final_answer")]
         }
+
+        let sidechatScrollFixture = ProcessInfo.processInfo.arguments.contains("--agent-sidechat-scroll-fixture")
+        if sidechatScrollFixture {
+            value.sidechatActions = [NativePanelItem(id: "sidechat-create", kind: "action", title: "新建 Sidechat", command: NativeCommand(name: "sidechat.create"))] +
+                (1...18).map { number in
+                    let id = "sidechat-fixture-\(number)"
+                    return NativePanelItem(id: id, kind: "action", title: "Sidechat \(number)",
+                        command: NativeCommand(name: "sidechat.open", params: ["id": .string(id)]))
+                }
+        }
         snapshot = value
         store.sendCommand = { [weak self] command in self?.dispatch(command) }
         publish()
+        if sidechatScrollFixture {
+            Task { [weak self] in
+                for tick in 1...35 {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, self.snapshot.threadId == "conversation-ui-thread" else { return }
+                    if tick == 12 { self.snapshot.sidechatActions?[1].title = "Sidechat 1 · 执行中" }
+                    self.snapshot.sidechatActions?[2].title = tick.isMultiple(of: 2) ? "Sidechat 2 · 执行中" : "Sidechat 2"
+                    self.publish()
+                }
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("--agent-error-alert-queue-fixture") { session.reportError("第二个操作失败，请稍后重试。") }
         if ProcessInfo.processInfo.arguments.contains("--agent-error-alert-modal-fixture") { session.settingsPresented = true }
         if ProcessInfo.processInfo.arguments.contains("--agent-delayed-report-fixture") {
@@ -460,6 +481,15 @@ final class AgentConversationFixture {
                     value: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 280 160'><rect x='20' y='10' width='240' height='55' rx='8' fill='#eee' stroke='#333'/><text x='140' y='43' text-anchor='middle'>开始</text><path d='M140 65 V95' stroke='#333'/><rect x='20' y='95' width='240' height='55' rx='8' fill='#eee' stroke='#333'/><text x='140' y='128' text-anchor='middle'>完成</text></svg>")]
                 self.publish()
             }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--agent-sidechat-scroll-fixture"), command.name == "sidechat.open",
+           case .string(let id) = command.params["id"], let branch = snapshot.sidechatActions?.first(where: { $0.id == id }) {
+            snapshot.threadId = id
+            snapshot.contextId = id
+            snapshot.title = branch.title ?? "Sidechat"
+            snapshot.sidechatActive = true
+            publish()
             return
         }
         if AgentFirstMessageFixture.dispatch(command, snapshot: snapshot, publish: { [weak self] value in

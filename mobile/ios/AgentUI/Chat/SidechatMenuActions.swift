@@ -1,19 +1,21 @@
 import SwiftUI
 
-struct SidechatMenuActions: View {
-    @Environment(AppSession.self) private var session
-    var body: some View {
-        ForEach(session.nativeSnapshot.sidechatActions ?? []) { action in
-            Button(role: action.command?.name == "sidechat.close" ? .destructive : nil) {
-                session.perform(action.command)
-            } label: {
-                Label(action.title ?? "Sidechat", systemImage: symbol(action.command?.name))
+extension ConversationMenuActions {
+    static func sidechatActions(for conversationID: UUID, session: AppSession) -> [Action] {
+        let contextID = session.nativeSnapshot.contextId
+        return (session.nativeSnapshot.sidechatActions ?? []).map { action in
+            Action(id: action.id, title: action.title ?? "Sidechat", symbol: sidechatSymbol(action.command?.name),
+                   disabled: action.disabled == true, destructive: action.command?.name == "sidechat.close") {
+                guard session.selectedConversationID == conversationID,
+                      session.nativeSnapshot.contextId == contextID,
+                      let current = session.nativeSnapshot.sidechatActions?.first(where: { $0.id == action.id }),
+                      current.disabled != true else { return }
+                session.perform(current.command)
             }
-            .disabled(action.disabled == true)
-            .accessibilityIdentifier(action.id)
         }
     }
-    private func symbol(_ command: String?) -> String {
+
+    private static func sidechatSymbol(_ command: String?) -> String {
         switch command {
         case "sidechat.create": "plus.bubble"
         case "sidechat.return": "arrow.uturn.backward"

@@ -1586,6 +1586,39 @@ final class AgentAppUITests: XCTestCase {
         waitForExpectations(timeout: 12)
     }
 
+    func testSidechatMenuKeepsScrollPositionDuringBranchRefresh() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["--agent-conversation-fixture", "--agent-sidechat-scroll-fixture",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+        let actions = app.buttons["conversation.actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 10))
+        actions.tap()
+        let menu = app.collectionViews.firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(menu.buttons["复制会话 ID"].isHittable)
+        let last = menu.buttons["Sidechat 18"].firstMatch
+        for _ in 0..<4 { menu.swipeUp() }
+        XCTAssertTrue(last.isHittable, "后台更新分支状态时也应能滑到最后一项")
+        let bottom = last.frame
+        for _ in 0..<3 {
+            menu.swipeUp()
+            XCTAssertTrue(last.isHittable)
+            XCTAssertEqual(last.frame, bottom, "触底后后台刷新不能重置滚动位置")
+        }
+
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.75)).tap()
+        actions.tap()
+        XCTAssertTrue(menu.buttons["Sidechat 1 · 执行中"].waitForExistence(timeout: 5), "重开菜单应读取当前分支状态")
+        for _ in 0..<4 { menu.swipeUp() }
+        XCTAssertTrue(last.isHittable)
+        last.tap()
+        XCTAssertTrue(app.navigationBars["Sidechat 18"].waitForExistence(timeout: 5))
+    }
+
     func testLongModelMenuKeepsScrollPositionDuringSnapshots() {
         let app = XCUIApplication()
         app.launchArguments = ["--native-ui-live", "--agent-conversation-fixture", "--agent-model-catalog-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
