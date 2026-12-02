@@ -1,15 +1,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AppBootstrap } from '../../src/App';
-const server = vi.hoisted(() => ({ enabled: false, clients: new Map<string, any>(), requests: [] as string[], projectRequests: [] as unknown[], threads: new Map<string, any[]>(), threadListGate: null as Promise<void> | null, failThreadList: false, catalogRequests: [] as unknown[], failCatalog: false }));
+import { remoteHttpRequestScheduler, type HttpRequestPriority } from '../../src/backends/http-request-scheduler';
+import type { RemoteWorkspaceSelection, RemoteWorkspaceSnapshot } from '../../server/remote-workspace';
+const server = vi.hoisted(() => ({ enabled: false, clients: new Map<string, any>(), requests: [] as string[], projectRequests: [] as unknown[], threads: new Map<string, any[]>(), threadListGate: null as Promise<void> | null, failThreadList: false, catalogRequests: [] as unknown[], failCatalog: false, readWorkspace: null as null | ((params: RemoteWorkspaceSelection, priority?: HttpRequestPriority) => Promise<RemoteWorkspaceSnapshot>) }));
 vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManager: class {
   constructor(private options: any) {}
   sync(backends: any[]) {
    if (!server.enabled) return;
    for (const backend of backends) {
     if (server.clients.has(backend.id)) continue;
-    const client = { onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, notify: (method: string) => this.options.onNotification(backend.id, { method }, client), request: async (method: string, params: any, options?: { priority?: string }) => {
+    const client = { remoteWorkspaceSnapshot: Boolean(server.readWorkspace), signal: new AbortController().signal, onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, notify: (method: string) => this.options.onNotification(backend.id, { method }, client), request: async (method: string, params: any, options?: { priority?: HttpRequestPriority }) => {
      server.requests.push(method);
+     if (method === 'mobile/workspace/read' && server.readWorkspace) return server.readWorkspace(params, options?.priority);
      if (method === 'skills/list' || method === 'plugin/installed') {
       server.catalogRequests.push({ method, params, priority: options?.priority });
       if (server.failCatalog) throw new Error('暂时无法读取目录');
@@ -96,6 +99,40 @@ function enableNativeMemoryTest() {
  localStorage.setItem('codex-mobile:collapsed-projects', '[]');
  Object.assign(window, { __CODEX_NATIVE_UI__: true, webkit: { messageHandlers: { nativeUI: { postMessage() {} } } }, codexMobilePublishNativeSnapshot: (snapshot: unknown) => posts.push(snapshot) });
 }
+
+it('远程首屏直接读取网关缓存，后台名额占满时仍能显示会话', async () => {
+ enableNativeMemoryTest();
+ vi.stubGlobal('__CODEX_NATIVE_ACTIVE__', true);
+ vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ items: [] }))));
+ const backend = { ...memoryRegistry.backends[0], gatewayMode: 'remote' as const, remoteTarget: {
+  mode: 'remote' as const, gatewayId: 'g', account: { accountId: 'a', accountUserId: 'u' }, target: { environmentId: 'e', installationId: 'i' },
+ } };
+ let release!: () => void;
+ const pending = new Promise<void>(resolve => { release = resolve; });
+ const occupySlot = () => remoteHttpRequestScheduler.run(backend.baseUrl, 'background', undefined, () => pending);
+ const occupied = [occupySlot(), occupySlot()];
+ const snapshot: RemoteWorkspaceSnapshot = {
+  projectState: { projects: ['/project'], projectlessThreadIds: [] },
+  pins: { revision: 1, threads: [] },
+  summaries: [],
+  view: { revision: 1, pages: [['/project', { threads: [{ id: 'cached-thread', name: '网关缓存会话', cwd: '/project' }], hasMore: false, nextCursor: null }]] },
+ };
+ const readWorkspace = vi.fn((_: RemoteWorkspaceSelection, priority: HttpRequestPriority = 'foreground') =>
+  remoteHttpRequestScheduler.run(backend.baseUrl, priority, undefined, async () => snapshot));
+ server.readWorkspace = readWorkspace;
+ try {
+  render(<AppBootstrap initialRegistry={{ ...memoryRegistry, backends: [backend] }} />);
+  await waitFor(() => expect(readWorkspace).toHaveBeenCalledWith(expect.objectContaining({ projects: expect.anything() }), 'foreground'));
+  expect(readWorkspace.mock.calls[0][0]).not.toHaveProperty('refresh');
+  await waitFor(() => expect(posts.at(-1)?.groups.some((group: any) => group.items.some((item: any) => item.threadId === 'cached-thread'))).toBe(true));
+  await act(async () => { server.clients.get(backend.id).notify('mobile/workspace/updated'); });
+  expect(readWorkspace).toHaveBeenLastCalledWith(expect.objectContaining({ projects: expect.anything() }), 'background-visible');
+ } finally {
+  cleanup();
+  await act(async () => { release(); await Promise.all(occupied); });
+  server.readWorkspace = null;
+ }
+});
 
 it('冷启动和技能变化不触发目录读取，在线前台定期低优先级刷新并保留上次成功结果', async () => {
  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });

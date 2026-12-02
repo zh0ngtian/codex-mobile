@@ -1119,16 +1119,16 @@ function BackendWorkspace({
       const pinRevision = pinnedRevisionRef.current;
       const refreshSequence = refreshSequenceRef.current;
       try {
+        const current = cachedWorkspaceRevisions.current;
         const snapshot = await client.request<RemoteWorkspaceSnapshot>("mobile/workspace/read",
           refresh ? { ...selection, refresh: true } : selection,
-          { priority: refresh ? "foreground" : "background-visible" });
+          { priority: refresh || current.client !== client ? "foreground" : "background-visible" });
         if (client !== clientRef.current || client.signal.aborted) return;
         if (!refresh && (threadRefreshRef.current!.pending(client) || refreshSequence !== refreshSequenceRef.current)) return;
         if (snapshot.models) applyRemoteModelCatalog(snapshot.models);
         if (snapshot.rateLimits) setRateLimits(snapshot.rateLimits);
         const { projectState, pins, view, summaries, failedProjects } = snapshot;
         if (!projectState) return;
-        const current = cachedWorkspaceRevisions.current;
         if (current.client !== client) {
           current.client = client;
           current.pins = undefined;
