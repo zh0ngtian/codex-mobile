@@ -491,6 +491,8 @@ class Session {
     if (this.replyTiming && message.method) this.observeReplyTiming(message, this.replyTiming);
     if (message.method && (this.remote || (message.id == null && !message.method.startsWith('thread/realtime/')))) {
       const epoch = this.epoch; const call: SessionCall = sessionCall();
+      // 第一条事件唤醒轮询时，已到达且正在排队的事件仍可使用这次请求的授权。
+      const receivingCall = this.remote ? this.waitingEventCall() ?? this.sharedEventCall?.() : undefined;
       this.notificationQueue = this.notificationQueue.then(async () => {
         if (this.socket !== socket || this.epoch !== epoch || !this.isOpen(socket)) return;
         const deliver = async (delivery: SessionCall) => {
@@ -503,12 +505,13 @@ class Session {
           if (fence) await withRemoteOperation(() => { assertCall(delivery); fence.assertLive(); }, project);
           else await project();
         };
-        const waiting = this.waitingEventCall() ?? this.sharedEventCall?.();
+        const waiting = receivingCall && !receivingCall.signal?.aborted && receivingCall.deadline > performance.now()
+          ? receivingCall : this.waitingEventCall() ?? this.sharedEventCall?.();
         if (!waiting) { await deliver(call); return; }
-        try { await deliver({ ...call, remoteAuthorization: waiting.remoteAuthorization }); }
+        try { await deliver({ deadline: Math.min(call.deadline, waiting.deadline), remoteAuthorization: waiting.remoteAuthorization }); }
         catch (error) {
-          if (!waiting.signal?.aborted) throw error;
-          // 切换网页视图取消一个等待者时，原流仍须按自己的授权处理刚收到的事件。
+          if (!waiting.signal?.aborted && waiting.deadline > performance.now()) throw error;
+          // 网页请求结束后，由原流对仍需处理的事件取得独立授权。
           await deliver(call);
         }
       }).catch(() => { void this.closeSocket(socket).catch(() => {}); });
