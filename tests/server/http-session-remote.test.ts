@@ -85,6 +85,48 @@ it('Remote 临时 Sidechat 事件复用同一目标的网页长轮询授权，�
   } finally { proof.mockRestore(); }
 });
 
+it('同一轮长轮询收到的一组事件在队列内继续复用授权', async () => {
+  const f = await sessionFixture();
+  const id = randomUUID();
+  await f.init(id);
+  const page = await f.events(id);
+  const browser = (f.sessions as any).sessions.get(id);
+  const route = f.frames.find(frame => frame.message?.method === 'initialize');
+  const arrival = vi.spyOn(browser, 'onMessage');
+  const proof = vi.spyOn((f.runtime as any).bundle.provider, 'verifyBinding');
+  const { gatewayId, account, target } = f.remote.target.descriptor;
+  const abort = new AbortController();
+  const remoteAuthorization = await f.remote.resolver.authorizeRemoteRequest({ mode: 'remote', gatewayId, account, target }, abort.signal);
+  const reading = f.sessions.readEvents(id, page.cursor, { deadline: performance.now() + 4000, signal: abort.signal, remoteAuthorization }, page.epoch, true);
+  let releaseFirst!: () => void;
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  let releaseSecond!: () => void;
+  const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+  f.remote.projections.images.notification = async message => {
+    if (message.params?.threadName === 'first') await first;
+    if (message.params?.threadName === 'second') await second;
+    return message;
+  };
+  try {
+    await until(() => browser.eventCalls.size === 1);
+    for (const threadName of ['first', 'second', 'third']) {
+      f.send(route, { method: 'thread/name/updated', params: { threadId: 'sidechat-burst', threadName } });
+    }
+    await until(() => arrival.mock.calls.length === 3);
+    releaseFirst();
+    expect((await reading).messages.map(message => message.params?.threadName)).toEqual(['first']);
+    expect(browser.eventCalls.size).toBe(0);
+    releaseSecond();
+    await browser.notificationQueue;
+    expect(browser.history.map((entry: any) => entry.message.params?.threadName)).toEqual(['first', 'second', 'third']);
+    expect(proof).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseFirst(); releaseSecond(); abort.abort();
+    await reading.catch(() => undefined);
+    arrival.mockRestore(); proof.mockRestore();
+  }
+});
+
 it('Remote 后台观察用摘要更新真实会话，完整回合只在显式读取时获取', async () => {
   const f = await sessionFixture(); const id = randomUUID(); await f.init(id);
   const threadId = 'observed'; const turn = { id: 'latest', status: 'inProgress', items: [{ type: 'agentMessage', text: '业务内容' }] };
