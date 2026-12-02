@@ -731,6 +731,34 @@ describe("HTTP 文字传输", () => {
     expect(polls).toHaveLength(3);
   });
 
+  it.each(['turn/start', 'turn/steer'])('Remote 临时 Sidechat 的 %s 在回执前立即启动事件长轮询', async method => {
+    vi.useFakeTimers();
+    const polls: URL[] = [];
+    let acknowledge!: (response: Response) => void;
+    const transport = setup((async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/events') {
+        polls.push(url);
+        if (polls.length === 1) return events({ active: false });
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }));
+      }
+      const message = init?.body && JSON.parse(String(init.body)).message;
+      if (message?.method === 'mobile/sidechat/rpc') return new Promise<Response>(resolve => { acknowledge = resolve; });
+      return Response.json({ result: { gateway: { directRequests: true, eventLongPolling: true } } });
+    }) as typeof fetch, `sidechat-${method}`, 'remote');
+    await vi.advanceTimersByTimeAsync(0);
+    await transport.send(JSON.stringify({ id: 1, method: 'initialize', params: {} }));
+    await transport.send(JSON.stringify({ method: 'initialized', params: {} }));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(polls).toHaveLength(1);
+    const send = transport.send(JSON.stringify({ id: 2, method: 'mobile/sidechat/rpc', params: { method, params: { threadId: 'side' } } }));
+    await vi.advanceTimersByTimeAsync(10);
+    acknowledge(Response.json({ result: { turn: { id: 'turn' } } }));
+    await send;
+    expect(polls).toHaveLength(2);
+    expect(polls[1].searchParams.get('wait')).toBe('1');
+  });
+
   it("拉取失败保留连接与最近状态，退避后恢复", async () => {
     vi.useFakeTimers();
     let pulls = 0;

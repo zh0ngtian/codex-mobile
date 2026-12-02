@@ -44,6 +44,47 @@ async function sessionFixture() {
   return { ...f, sessions, remote, frames, call, events, send, attach, respond(fn: typeof respond) { respond = fn; },
     init: (id: string) => call(id, { id: 1, method: 'initialize', params: { clientInfo: { name: 'controlled-session', version: '1' } } }) };
 }
+it('Remote 临时 Sidechat 事件复用同一目标的网页长轮询授权，直到回合完成', async () => {
+  const f = await sessionFixture();
+  const browserId = randomUUID(), parentId = randomUUID(), threadId = randomUUID(), turnId = randomUUID();
+  f.respond(frame => {
+    const message = frame.message;
+    if (!message?.method || message.id == null) return;
+    const result = message.method === 'thread/fork' ? { thread: { id: threadId, ephemeral: true } }
+      : message.method === 'turn/start' ? { turn: { id: turnId, status: 'inProgress', items: [] } } : {};
+    f.send(frame, { id: message.id, result });
+  });
+  await f.init(browserId);
+  await f.call(browserId, { method: 'initialized' });
+  const sidechat = (method: string, params: unknown) => f.call(browserId, { id: randomUUID(), method: 'mobile/sidechat/rpc', params: { method, params } });
+  expect((await sidechat('thread/fork', { threadId: parentId, lastTurnId: randomUUID(), ephemeral: true, excludeTurns: true })).body.result.thread.id).toBe(threadId);
+  expect((await sidechat('turn/start', { threadId, input: [] })).body.result.turn.id).toBe(turnId);
+  const route = f.frames.find(frame => frame.message?.method === 'thread/fork');
+  const browser = (f.sessions as any).sessions.get(browserId);
+  const { gatewayId, account, target } = f.remote.target.descriptor;
+  const proof = vi.spyOn((f.runtime as any).bundle.provider, 'verifyBinding');
+  let page = await f.events(browserId);
+  try {
+    for (const [message, active] of [
+      [{ method: 'thread/status/changed', params: { threadId, status: { type: 'idle' } } }, true],
+      [{ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } }, false],
+    ] as const) {
+      const abort = new AbortController();
+      const { signal } = abort;
+      proof.mockClear();
+      const remoteAuthorization = await f.remote.resolver.authorizeRemoteRequest({ mode: 'remote', gatewayId, account, target }, signal);
+      const reading = f.sessions.readEvents(browserId, page.cursor, { deadline: performance.now() + 4000, signal, remoteAuthorization }, page.epoch, true);
+      try {
+        await until(() => browser.eventCalls.size === 1);
+        f.send(route, message);
+        page = await reading;
+        expect(page.messages).toContainEqual(message);
+        expect({ active: page.active, checks: proof.mock.calls.length }).toEqual({ active, checks: 1 });
+      } finally { abort.abort(); await reading.catch(() => undefined); }
+    }
+  } finally { proof.mockRestore(); }
+});
+
 it('Remote 后台观察用摘要更新真实会话，完整回合只在显式读取时获取', async () => {
   const f = await sessionFixture(); const id = randomUUID(); await f.init(id);
   const threadId = 'observed'; const turn = { id: 'latest', status: 'inProgress', items: [{ type: 'agentMessage', text: '业务内容' }] };

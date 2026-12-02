@@ -24,7 +24,11 @@ function persistentWrite(operation: PendingWrite): PendingWrite {
 }
 const pendingWrites = new Map<string, Map<string, PendingWrite>>();
 const eventPollPaused = Symbol("event poll paused");
-const submitsTurn = (method?: string) => method === "turn/start" || method === "turn/steer";
+const submitsTurn = (message: RpcMessage) => {
+  const method = message.method === "mobile/sidechat/rpc"
+    ? (message.params as { method?: string } | undefined)?.method : message.method;
+  return method === "turn/start" || method === "turn/steer";
+};
 
 export class RemoteGatewayError extends Error {
   readonly status = 503;
@@ -278,7 +282,7 @@ export class HttpRpcTransport extends EventTarget {
     };
     if (signature) this.inflightWrites.add(requestId);
     if (signature && message.method && message.id != null) this.inflightRpcWrites.set(message.id, operation);
-    if (this.eventLongPolling && submitsTurn(message.method)) this.schedule(0);
+    if (this.eventLongPolling && submitsTurn(message)) this.schedule(0);
     try {
       for (let attempt = 0; (attempt < 3 || !signature && Date.now() < deadline) && this.readyState === 1; attempt++) {
         try {
@@ -326,7 +330,7 @@ export class HttpRpcTransport extends EventTarget {
         this.initialized = true;
         this.firstPoll = this.poll();
         this.scheduleOperations(0);
-      } else if (!response.error && submitsTurn(message.method)) {
+      } else if (!response.error && submitsTurn(message)) {
         this.active = true;
         this.schedule(0);
       } else if (!message.method && message.id != null && operation.epoch === this.epoch) {
@@ -412,7 +416,7 @@ export class HttpRpcTransport extends EventTarget {
 
   private shouldWaitForEvents() {
     return this.eventLongPolling && !this.latestRequests.length && !this.answeredRequests.size &&
-      (this.active || [...this.inflightRpcWrites.values()].some(operation => submitsTurn(operation.message.method)));
+      (this.active || [...this.inflightRpcWrites.values()].some(operation => submitsTurn(operation.message)));
   }
 
   private schedule(delay?: number) {
