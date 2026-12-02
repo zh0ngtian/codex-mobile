@@ -1,15 +1,21 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AppBootstrap } from '../../src/App';
-const server = vi.hoisted(() => ({ enabled: false, clients: new Map<string, any>(), requests: [] as string[], projectRequests: [] as unknown[], threads: new Map<string, any[]>(), threadListGate: null as Promise<void> | null, failThreadList: false }));
+const server = vi.hoisted(() => ({ enabled: false, clients: new Map<string, any>(), requests: [] as string[], projectRequests: [] as unknown[], threads: new Map<string, any[]>(), threadListGate: null as Promise<void> | null, failThreadList: false, catalogRequests: [] as unknown[], failCatalog: false }));
 vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManager: class {
   constructor(private options: any) {}
   sync(backends: any[]) {
    if (!server.enabled) return;
    for (const backend of backends) {
     if (server.clients.has(backend.id)) continue;
-    const client = { onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, request: async (method: string, params: any) => {
+    const client = { onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, notify: (method: string) => this.options.onNotification(backend.id, { method }, client), request: async (method: string, params: any, options?: { priority?: string }) => {
      server.requests.push(method);
+     if (method === 'skills/list' || method === 'plugin/installed') {
+      server.catalogRequests.push({ method, params, priority: options?.priority });
+      if (server.failCatalog) throw new Error('暂时无法读取目录');
+      if (method === 'skills/list') return { data: [{ skills: [{ name: 'project-skill', path: '/skills/project/SKILL.md', description: '项目技能', scope: 'repo', enabled: true }] }] };
+      return { marketplaces: [{ plugins: [{ id: 'project-plugin@test', name: 'project-plugin', installed: true, enabled: true, availability: 'AVAILABLE' }] }] };
+     }
      if (method === 'threadSection/list') return { data: [{ id: '01984de2-8f74-7c91-a3b2-5c5e937cf318', name: 'Pinned' }], nextCursor: null };
      if (method === 'thread/list' && params?.sectionId) return { data: [], nextCursor: null };
      if (method === 'thread/list') server.projectRequests.push(params);
@@ -90,6 +96,52 @@ function enableNativeMemoryTest() {
  localStorage.setItem('codex-mobile:collapsed-projects', '[]');
  Object.assign(window, { __CODEX_NATIVE_UI__: true, webkit: { messageHandlers: { nativeUI: { postMessage() {} } } }, codexMobilePublishNativeSnapshot: (snapshot: unknown) => posts.push(snapshot) });
 }
+
+it('冷启动和技能变化不触发目录读取，在线前台定期低优先级刷新并保留上次成功结果', async () => {
+ vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+ try {
+  enableNativeMemoryTest();
+  vi.stubGlobal('__CODEX_NATIVE_ACTIVE__', true);
+  server.threads.set('a', [{ id: 'catalog-thread', name: '目录测试会话', cwd: '/project' }]);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ projects: ['/project'], projectlessThreadIds: [] }))));
+  render(<AppBootstrap initialRegistry={{ ...memoryRegistry, backends: memoryRegistry.backends.slice(0, 1) }} />);
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await advance(80);
+  await advance(80);
+  expect(posts.at(-1)?.groups.some((group: any) => group.items.some((item: any) => item.threadId === 'catalog-thread'))).toBe(true);
+  await act(async () => command('catalog-open-thread', 'thread.open', { backendId: 'a', threadId: 'catalog-thread' }));
+  await advance(80);
+  expect(posts.at(-1)?.cwd).toBe('/project');
+  await advance(1_500);
+  expect(server.catalogRequests).toEqual([]);
+  await act(async () => server.clients.get('a').notify('skills/changed'));
+  await advance(57_000);
+  expect(server.catalogRequests).toEqual([]);
+  await advance(2_000);
+  expect(server.catalogRequests).toEqual([
+   { method: 'skills/list', params: { cwds: ['/project'], forceReload: true }, priority: 'background' },
+   { method: 'plugin/installed', params: { cwds: ['/project'] }, priority: 'background' },
+  ]);
+  const contextId = posts.at(-1).contextId;
+  await act(async () => command('catalog-open-panel', 'panel.open', { contextId, id: 'mentions' }));
+  await advance(80);
+  const candidates = () => posts.at(-1)?.panel?.items.map((item: any) => item.title);
+  expect(candidates()).toEqual(expect.arrayContaining(['project-skill', 'project-plugin']));
+  expect(server.catalogRequests).toHaveLength(2);
+  server.failCatalog = true;
+  await advance(60_000);
+  expect(server.catalogRequests).toHaveLength(4);
+  expect(candidates()).toEqual(expect.arrayContaining(['project-skill', 'project-plugin']));
+  vi.stubGlobal('__CODEX_NATIVE_ACTIVE__', false);
+  await advance(60_000);
+  expect(server.catalogRequests).toHaveLength(4);
+ } finally {
+  cleanup();
+  vi.useRealTimers();
+  server.catalogRequests.length = 0;
+  server.failCatalog = false;
+ }
+});
 
 it.each(['local', 'remote'] as const)('%s原生刷新命令等待共享RPC结果，保留旧行并交付新列表', async gatewayMode => {
  enableNativeMemoryTest();

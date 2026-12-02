@@ -20,10 +20,8 @@ export class AsyncValueCache<T> {
     if (!forceReload && this.values.has(key)) {
       return Promise.resolve(this.values.get(key)!);
     }
-    if (!forceReload) {
-      const existing = this.pending.get(key);
-      if (existing) return existing.promise;
-    }
+    const existing = this.pending.get(key);
+    if (existing) return existing.promise;
 
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);

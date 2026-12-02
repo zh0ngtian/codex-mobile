@@ -55,7 +55,7 @@ describe("插件 @ 提及", () => {
 
     expect(request).toHaveBeenCalledWith("plugin/installed", {
       cwds: ["/tmp/project"],
-    });
+    }, { priority: "background" });
     expect(result).toEqual([plugins[1]]);
   });
 

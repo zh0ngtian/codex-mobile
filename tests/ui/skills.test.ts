@@ -48,7 +48,7 @@ describe("Skill @ 提及", () => {
     expect(request).toHaveBeenCalledWith("skills/list", {
       cwds: ["/tmp/project"],
       forceReload: true,
-    });
+    }, { priority: "background" });
     expect(result).toEqual([skills[1]]);
   });
 

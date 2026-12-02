@@ -1032,34 +1032,12 @@ function BackendWorkspace({
   }, [active?.id, connection, uploadUsageConnectionVersion]);
 
   useEffect(() => {
-    const client = clientRef.current;
-    if (
-      connection !== "online" ||
-      conversationLoadState !== "ready" ||
-      !client ||
-      !active
-    ) return;
-    let cancelled = false;
-    const loadCatalogs = () => {
-      if (cancelled || client !== clientRef.current) return;
-      void loadSkillsForCwd(client, active.cwd ?? null);
-      void loadPluginsForCwd(client, active.cwd ?? null);
-    };
-    if (window.requestIdleCallback) {
-      const handle = window.requestIdleCallback(loadCatalogs, {
-        timeout: 1_500,
-      });
-      return () => {
-        cancelled = true;
-        window.cancelIdleCallback(handle);
-      };
-    }
-    const handle = window.setTimeout(loadCatalogs, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(handle);
-    };
-  }, [active?.cwd, active?.id, connection, conversationLoadState]);
+    if (connection !== "online" || !foregroundRecoveryActive) return;
+    const timer = window.setInterval(() => {
+      if (isClientForeground()) void loadMentionCatalogs(true);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [connection, foregroundRecoveryActive]);
 
   useEffect(
     () => () => {
@@ -1730,18 +1708,6 @@ function BackendWorkspace({
           if (message.method === "turn/plan/updated") {
             setActive((current) => current?.id === params.threadId
               ? { ...current, mobilePlan: params.plan ?? [] } : current);
-          }
-          if (message.method === "skills/changed") {
-            void loadSkillsForCwd(
-              client,
-              activeRef.current?.cwd ?? null,
-              true,
-            );
-            void loadPluginsForCwd(
-              client,
-              activeRef.current?.cwd ?? null,
-              true,
-            );
           }
           if (message.method === "thread/name/updated" && params.threadId) {
             const threadId = String(params.threadId);
@@ -2414,30 +2380,31 @@ function BackendWorkspace({
     if (imageInputRef.current) imageInputRef.current.value = "";
   }
 
+  async function loadMentionCatalogs(refresh = false) {
+    const client = clientRef.current;
+    const conversation = activeRef.current;
+    if (!client || client.signal?.aborted || !conversation) return;
+    const cwd = conversation.cwd ?? null;
+    await Promise.all([
+      loadSkillsForCwd(client, cwd, refresh),
+      loadPluginsForCwd(client, cwd, refresh),
+    ]);
+  }
+
   async function loadSkillsForCwd(
     client: AppServerClient,
     cwd: string | null,
     forceReload = false,
   ) {
-    const sequence = ++skillLoadSequenceRef.current;
     const cacheKey = `${backend.id}\u0000${cwd ?? ""}`;
-    const cached = forceReload
-      ? undefined
-      : skillCatalogCacheRef.current.get(cacheKey);
-    if (cached) {
-      if (
-        client === clientRef.current &&
-        (activeRef.current?.cwd ?? null) === cwd
-      ) {
-        setSkillCatalog({ cwd, skills: cached, loading: false });
-      }
-      return;
-    }
-    setSkillCatalog((current) => ({
-      cwd,
-      skills: current.cwd === cwd ? current.skills : [],
-      loading: true,
-    }));
+    const cached = skillCatalogCacheRef.current.get(cacheKey);
+    setSkillCatalog((current) =>
+      current.cwd === cwd && (cached ? current.skills === cached : current.loading)
+        ? current
+        : { cwd, skills: cached ?? [], loading: !cached },
+    );
+    if (cached && !forceReload) return;
+    const sequence = ++skillLoadSequenceRef.current;
     try {
       const skills = await skillCatalogCacheRef.current.load(
         cacheKey,
@@ -2457,7 +2424,7 @@ function BackendWorkspace({
         client === clientRef.current &&
         (activeRef.current?.cwd ?? null) === cwd
       ) {
-        setSkillCatalog({ cwd, skills: [], loading: false });
+        setSkillCatalog({ cwd, skills: cached ?? [], loading: false });
       }
     }
   }
@@ -2467,25 +2434,15 @@ function BackendWorkspace({
     cwd: string | null,
     forceReload = false,
   ) {
-    const sequence = ++pluginLoadSequenceRef.current;
     const cacheKey = `${backend.id}\u0000${cwd ?? ""}`;
-    const cached = forceReload
-      ? undefined
-      : pluginCatalogCacheRef.current.get(cacheKey);
-    if (cached) {
-      if (
-        client === clientRef.current &&
-        (activeRef.current?.cwd ?? null) === cwd
-      ) {
-        setPluginCatalog({ cwd, plugins: cached, loading: false });
-      }
-      return;
-    }
-    setPluginCatalog((current) => ({
-      cwd,
-      plugins: current.cwd === cwd ? current.plugins : [],
-      loading: true,
-    }));
+    const cached = pluginCatalogCacheRef.current.get(cacheKey);
+    setPluginCatalog((current) =>
+      current.cwd === cwd && (cached ? current.plugins === cached : current.loading)
+        ? current
+        : { cwd, plugins: cached ?? [], loading: !cached },
+    );
+    if (cached && !forceReload) return;
+    const sequence = ++pluginLoadSequenceRef.current;
     try {
       const plugins = await pluginCatalogCacheRef.current.load(
         cacheKey,
@@ -2505,7 +2462,7 @@ function BackendWorkspace({
         client === clientRef.current &&
         (activeRef.current?.cwd ?? null) === cwd
       ) {
-        setPluginCatalog({ cwd, plugins: [], loading: false });
+        setPluginCatalog({ cwd, plugins: cached ?? [], loading: false });
       }
     }
   }
@@ -5082,6 +5039,7 @@ function BackendWorkspace({
     olderTurnsState, error, syncStale: syncState?.stale, draftSaveStatus,
     getDraft: () => currentDraftRef.current.text,
     setDraft: value => { draftInputRevisionRef.current += 1; currentDraftRef.current = { ...currentDraftRef.current, text: value }; setDraft(value); },
+    loadMentionCatalogs: () => void loadMentionCatalogs(),
     send: () => sendMessage(true), stop: interrupt, chooseModel, chooseEffort,
     removeAttachment: id => {
       setDraftImages(current => current.filter(item => item.id !== id));
@@ -5227,6 +5185,7 @@ function BackendWorkspace({
             if (fast) chooseSpeed(displayedServiceTier === "fast" || displayedServiceTier === "priority" ? null : fast.id);
           }}
           onOpenPermissionSettings={() => setPicker("permission")}
+          onMentionOpen={() => void loadMentionCatalogs()}
           onDraftChange={value => { draftInputRevisionRef.current += 1; currentDraftRef.current = { ...currentDraftRef.current, text: value }; setDraft(value); }}
           historyEdit={historyEdit}
           onEditUserMessage={beginHistoricalMessageEdit}

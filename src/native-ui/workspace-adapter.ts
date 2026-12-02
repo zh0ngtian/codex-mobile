@@ -34,6 +34,7 @@ export interface NativeWorkspaceController {
   skills: InstalledSkill[]; plugins: InstalledPlugin[]; queued: RecordValue[]; approvalCount: number;
   loadState: string; loadError?: string; olderTurnsState: string; error: string; syncStale?: boolean; draftSaveStatus?: string;
   setDraft: (value: string, revision?: number, caretOffset?: number) => void; send: () => Promise<boolean | void>; stop: () => Promise<void>;
+  loadMentionCatalogs?: () => void;
   chooseModel: (value: string) => void; chooseEffort: (value: string) => void; removeAttachment: (id: string) => void;
   selectFiles: (files: File[]) => Promise<boolean | void>; selectLocation: () => Promise<boolean>; saveDraft: () => Promise<boolean | void>;
   retry: () => void; loadOlder: () => Promise<boolean>; editMessage: (turnId: string, messageId: string) => void;
@@ -172,7 +173,14 @@ export function createWorkspaceAdapter(c: NativeWorkspaceController, panel: Pane
     'sidechat.open': p => c.extended?.callbacks.openSidechat(String(p.id)),
     'sidechat.return': () => c.extended?.callbacks.returnFromSidechat(),
     'sidechat.close': p => c.extended?.callbacks.closeSidechat(String(p.id)),
-    'draft.set': p => c.setDraft(String(p.value), Number(p.revision), typeof p.caretOffset === 'number' ? p.caretOffset : String(p.value).length),
+    'draft.set': p => {
+      const value = String(p.value);
+      const caret = typeof p.caretOffset === 'number' ? p.caretOffset : value.length;
+      const previous = c.getDraft?.() ?? c.draft;
+      const previousCaret = c.getCaret?.() ?? c.caretOffset ?? previous.length;
+      if (skillMentionAt(value, caret) && !skillMentionAt(previous, previousCaret)) c.loadMentionCatalogs?.();
+      c.setDraft(value, Number(p.revision), caret);
+    },
     'message.send': async () => {
       if (c.imageReading || c.draftSaving) throw new Error(t('当前无法发送消息'));
       if (await c.send() === false) throw new Error(t('消息未发送，请查看会话错误'));
@@ -213,6 +221,7 @@ export function createWorkspaceAdapter(c: NativeWorkspaceController, panel: Pane
       const id = String(p.id);
       if (!business.accepts(id) && id !== 'mentions' && !groupConversationTurns(c.active?.turns ?? []).some((turn: RecordValue) => id === `changes:${turn.id}` || turn.items?.some((item: RecordValue) => id === `tool:${turn.id}:${item.id}`))) throw new Error(t('此面板尚未接入'));
       panel.closeRich?.(); panel.setPanel(id);
+      if (id === 'mentions') c.loadMentionCatalogs?.();
       const tool = groupConversationTurns(c.active?.turns ?? []).flatMap((turn: RecordValue) => (turn.items ?? []).map((item: RecordValue) => ({ turn, item }))).find(({ turn, item }: { turn: RecordValue; item: RecordValue }) => id === `tool:${turn.id}:${item.id}`);
       if (tool?.item.type === 'imageGeneration' && tool.item.status === 'failed') void panel.loadDiagnostic?.(String(tool.item.id));
       panel.setQuery(id.startsWith('queue-edit:') ? String(c.queued.find(q => `queue-edit:${q.id}` === id)?.inputText ?? c.queued.find(q => `queue-edit:${q.id}` === id)?.text ?? '') : id === 'thread-rename' ? String(c.active?.name ?? '') : '');

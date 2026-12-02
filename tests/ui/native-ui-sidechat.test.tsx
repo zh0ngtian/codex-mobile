@@ -600,7 +600,6 @@ it('历史编辑仅修改引用封装的问题，不激活引用内skill/plugin'
  await waitFor(()=>expect(posts.at(-1)?.threadId).toBe('sent-thread'));
  await act(async()=>boundary.options.onNotification('a',{method:'turn/completed',params:{threadId:'sent-thread',turn:{id:'turn-live',status:'completed',items:[{id:'history-source',type:'userMessage',content:[{type:'text',text:original}]}]}}}));
  await waitFor(()=>expect(posts.at(-1)?.busy).toBe(false));
- await waitFor(()=>expect(boundary.requests.some(r=>r.method==='plugin/installed')).toBe(true));
  await act(async()=>command('history-quote-catalog-check','draft.set',{contextId:initial,value:'@',revision:2}));
  await waitFor(()=>expect(posts.at(-1)?.mentions.some((m:any)=>m.title==='private-plugin')).toBe(true));
  await act(async()=>command('history-quote-edit','message.edit',{contextId:initial,turnId:'turn-live',messageId:'history-source'}));

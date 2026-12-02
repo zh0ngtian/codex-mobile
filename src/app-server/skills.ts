@@ -33,7 +33,7 @@ export async function listInstalledSkills(
   const result = await client.request<SkillsListResponse>("skills/list", {
     ...(cwd ? { cwds: [cwd] } : {}),
     ...(forceReload ? { forceReload: true } : {}),
-  });
+  }, { priority: "background" });
   const byPath = new Map<string, InstalledSkill>();
   for (const entry of result.data ?? []) {
     for (const skill of entry.skills ?? []) {

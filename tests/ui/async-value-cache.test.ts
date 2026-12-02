@@ -14,6 +14,7 @@ describe("异步目录缓存", () => {
     const first = cache.load("backend\0/tmp/project", loader);
     const second = cache.load("backend\0/tmp/project", loader);
     expect(first).toBe(second);
+    expect(cache.load("backend\0/tmp/project", loader, true)).toBe(first);
     expect(loader).toHaveBeenCalledOnce();
 
     complete(["cached"]);

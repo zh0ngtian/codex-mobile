@@ -208,6 +208,7 @@ export function ConversationPage({
   onToggleFast,
   availableControls,
   onOpenPermissionSettings,
+  onMentionOpen,
   onDraftChange,
   nativeContextId = '',
   conversationVisible = true,
@@ -285,6 +286,7 @@ export function ConversationPage({
   onToggleFast: () => void;
   availableControls: { model: boolean; effort: boolean; fast: boolean; permission: boolean };
   onOpenPermissionSettings: () => void;
+  onMentionOpen?: () => void;
   onDraftChange: (value: string) => void;
   historyEdit?: {
     target: HistoricalMessageEditTarget;
@@ -397,7 +399,9 @@ export function ConversationPage({
       ]
     : [];
   const syncSkillMention = (value: string, cursor: number | null) => {
-    setSkillMention(skillMentionAt(value, cursor ?? value.length));
+    const mention = skillMentionAt(value, cursor ?? value.length);
+    if (mention && !skillMention) onMentionOpen?.();
+    setSkillMention(mention);
   };
   const chooseSkill = (skill: InstalledSkill) => {
     const revision = composerIdentityRef.current.revision;

@@ -28,6 +28,7 @@ export async function listInstalledPlugins(
   const result = await client.request<PluginsInstalledResponse>(
     "plugin/installed",
     cwd ? { cwds: [cwd] } : {},
+    { priority: "background" },
   );
   const byId = new Map<string, InstalledPlugin>();
   for (const marketplace of result.marketplaces ?? []) {
