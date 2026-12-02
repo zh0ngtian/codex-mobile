@@ -19,6 +19,8 @@ export interface AggregatedThreadItem extends DisplayRecord {
   timestamp: number;
   pinned: boolean;
   unread: boolean;
+  sidechatRunning?: boolean;
+  sidechatUnread?: boolean;
   thread: DisplayRecord;
 }
 
@@ -44,6 +46,7 @@ function threadTimestamp(thread: DisplayRecord) {
 export function aggregateThreads(
   backends: ThreadSource[],
   threadsByBackend: Record<string, DisplayRecord[]>,
+  snapshots: Record<string, { sidechatAttention: Record<string, { sidechatRunning: boolean; sidechatUnread: boolean }> }> = {},
 ) {
   return backends
     .flatMap((backend) =>
@@ -58,6 +61,7 @@ export function aggregateThreads(
           pinned: thread.isPinned === true,
           unread:
             thread.isUnread === true && !isThreadRunning(thread.status),
+          ...snapshots[backend.id]?.sidechatAttention[String(thread.id)],
           thread,
         }),
       ),

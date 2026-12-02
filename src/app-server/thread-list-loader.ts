@@ -39,6 +39,7 @@ interface ThreadListLoadOptions {
   prioritizedThreadIds?: string[];
   includeRunningThreads?: boolean;
   rememberedRunningThreadIds?: string[];
+  onSidechatSummaries?: (branches: ThreadRecord[]) => void;
   preferredProjectCwds?: string[];
   expandedProjectCwds?: string[];
 }
@@ -48,9 +49,14 @@ async function loadPrioritizedThreadRecords(
   explicitIds: Set<string>,
   includeRunningThreads: boolean,
   onData: (threads: ThreadRecord[]) => void,
+  onSidechats?: (branches: ThreadRecord[]) => void,
 ) {
   if (client.sidebarIndex) {
-    const result = await client.request("mobile/sidebar/summaries", { threadIds: [...explicitIds], includeRunning: includeRunningThreads });
+    const result = await client.request("mobile/sidebar/summaries", {
+      threadIds: [...explicitIds], includeRunning: includeRunningThreads,
+      ...(onSidechats ? { includeSidechats: true } : {}),
+    });
+    if (Array.isArray(result.sidechats)) onSidechats?.(result.sidechats);
     onData(dedupeThreadsById(result.data));
     return;
   }
@@ -385,7 +391,10 @@ export function createLatestThreadListLoader(
       const summaryIds = new Set([...explicitIds, ...(options.rememberedRunningThreadIds ?? [])]);
       const priorityRequest = summaryIds.size || options.includeRunningThreads
         ? loadPrioritizedThreadRecords(client.sidebarIndex ? visibleBackground : background,
-          summaryIds, options.includeRunningThreads === true, publishPrioritized)
+          summaryIds, options.includeRunningThreads === true, publishPrioritized,
+          options.onSidechatSummaries && (branches => {
+            if (sequence === latestSequence) options.onSidechatSummaries?.(branches);
+          }))
         : Promise.resolve();
       const projectRequest = legacyProjectRequest ?? loadProjects();
       const promise = Promise.allSettled([priorityRequest, projectRequest])

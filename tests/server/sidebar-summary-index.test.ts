@@ -23,6 +23,22 @@ describe("网关边栏摘要索引", () => {
     expect(f.request.mock.calls.map(([m]) => m)).toEqual(["thread/loaded/list"]);
   });
 
+  it("按需返回官方分支状态，保留普通摘要和正文边界", async () => {
+    const f = fixture();
+    Object.assign(f.records.get("1")!, { attachedToThreadId: "parent", name: "分支标题" });
+    Object.assign(f.records.get("2")!, { attachedToThreadId: "parent" });
+    Object.assign(f.records.get("3")!, { attachedToThreadId: "parent", archived: true });
+    Object.assign(f.records.get("4")!, { attachedToThreadId: "parent", ephemeral: true });
+    const params = { threadIds: ["2", "3", "4", "5"], includeRunning: true };
+    expect(await f.index.summaries(params)).not.toHaveProperty("sidechats");
+    const result = await f.index.summaries({ ...params, includeSidechats: true });
+    expect(result.data.map(thread => thread.id)).toEqual(["5"]);
+    expect(result.sidechats).toEqual([
+      { id: "2", attachedToThreadId: "parent", status: { type: "idle" } },
+      { id: "1", attachedToThreadId: "parent", status: { type: "active" } },
+    ]);
+  });
+
   it("状态事件使结束运行重新核对；旧运行 ID 即使离开 loaded 仍回填空闲", async () => {
     const f = fixture(); await f.index.summaries({ threadIds: [], includeRunning: true });
     f.records.set("1", { ...f.records.get("1")!, status: { type: "idle" } });

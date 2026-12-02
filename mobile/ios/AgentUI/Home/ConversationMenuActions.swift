@@ -22,7 +22,9 @@ struct ConversationMenuActions: View {
     private func buttons(_ actions: [Action]) -> some View {
         ForEach(actions) { action in
             Button(role: action.destructive ? .destructive : nil, action: action.perform) {
-                Label(action.title, systemImage: action.symbol)
+                Label { Text(action.title) } icon: {
+                    if let image = action.image { Image(uiImage: image) }
+                }
             }
             .disabled(action.disabled)
             .accessibilityIdentifier(action.id)
@@ -35,14 +37,20 @@ struct ConversationMenuActions: View {
         let symbol: String
         var disabled = false
         var destructive = false
+        var running = false
+        var unread = false
         let perform: () -> Void
+
+        var image: UIImage? {
+            CodexMobileActionMenuBridge.actionImage(symbol: symbol, running: running, unread: unread)
+        }
 
         @MainActor
         func menuElement(select: @escaping (String) -> Void) -> UIAction {
             var attributes: UIMenuElement.Attributes = []
             if disabled { attributes.insert(.disabled) }
             if destructive { attributes.insert(.destructive) }
-            return UIAction(title: title, image: UIImage(systemName: symbol), identifier: UIAction.Identifier(id), attributes: attributes) { _ in
+            return UIAction(title: title, image: image, identifier: UIAction.Identifier(id), attributes: attributes) { _ in
                 select(id)
             }
         }

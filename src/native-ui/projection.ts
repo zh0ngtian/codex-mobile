@@ -190,7 +190,8 @@ export function projectNavigation(input: NavigationInput): NativeGroup[] {
       backendId: item.backendId, threadId: item.threadId, cwd: item.thread.isProjectless === true || item.thread.cwd === PROJECTLESS_GROUP_ID ? '' : String(item.thread.cwd ?? ''),
       projectCwd: item.thread.projectCwd,
       isPinned: item.pinned, isUnread: item.unread, running: isThreadRunning(item.thread.status), timestamp: item.timestamp,
-      badge: isThreadRunning(item.thread.status) ? t('运行中') : item.unread ? t('未读') : undefined,
+      sidechatRunning: item.sidechatRunning, sidechatUnread: item.sidechatUnread,
+      badge: isThreadRunning(item.thread.status) || item.sidechatRunning ? t('运行中') : item.unread || item.sidechatUnread ? t('未读') : undefined,
       selected: input.selectedBackendId === item.backendId && input.activeThreadId === item.threadId,
       command: nativeCommand('thread.open', params),
       actions: item.thread.gatewayPendingCreation ? item.thread.gatewayOperationState === 'queued' ? [nativeAction(`${item.backendId}:${item.threadId}:cancel-creation`, t('取消创建'), 'thread.manage', { ...params, action: 'cancel-creation' })] : [] : [

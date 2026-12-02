@@ -6,10 +6,10 @@ export interface NativeCommand { id?: string; name: string; params: NativeParams
 export interface NativeOption { id: string; title: string; value: string; subtitle?: string; efforts?: NativeOption[]; defaultEffort?: string }
 export interface NativePanelItem {
   id: string; kind: string; title?: string; text?: string; value?: string; previewURL?: string; values?: string[];
-  line?: number; options?: NativeOption[]; command?: NativeCommand; children?: NativePanelItem[]; disabled?: boolean;
+  line?: number; options?: NativeOption[]; command?: NativeCommand; children?: NativePanelItem[]; disabled?: boolean; running?: boolean; isUnread?: boolean;
 }
 export interface NativeNavigationItem { id: string; title: string; subtitle?: string; badge?: string; selected?: boolean; command?: NativeCommand; actions?: NativePanelItem[];
-  backendId?: string; threadId?: string; cwd?: string; projectCwd?: string; isPinned?: boolean; isUnread?: boolean; running?: boolean; timestamp?: number;
+  backendId?: string; threadId?: string; cwd?: string; projectCwd?: string; isPinned?: boolean; isUnread?: boolean; running?: boolean; sidechatRunning?: boolean; sidechatUnread?: boolean; timestamp?: number;
   inputText?: string; queueState?: string; attachmentCount?: number; revision?: number; error?: string; attachments?: NativeAttachment[]; configuration?: NativeQueueConfiguration }
 export interface NativeGroup { id: string; title: string; items: NativeNavigationItem[]; command?: NativeCommand; actions?: NativePanelItem[]; collapsed?: boolean;
   category?: 'pinned' | 'project' | 'recent' | 'search'; subtitle?: string; loading?: string; newCommand?: NativeCommand;

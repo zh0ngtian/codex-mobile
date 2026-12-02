@@ -6,6 +6,8 @@ export type MenuAction = {
   id: string;
   title: string;
   icon?: string;
+  running?: boolean;
+  isUnread?: boolean;
   disabled?: boolean;
   destructive?: boolean;
   copyText?: string;

@@ -13,4 +13,6 @@ struct NativePanelItem: Codable, Identifiable {
     var disabled: Bool? = nil
     var previewURL: String? = nil
     var line: Int? = nil
+    var running: Bool? = nil
+    var isUnread: Bool? = nil
 }

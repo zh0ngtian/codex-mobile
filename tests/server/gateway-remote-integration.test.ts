@@ -6,6 +6,7 @@ import { OperationQueue } from '../../server/operation-queue.js';
 import { OperationScheduler } from '../../server/operation-scheduler.js';
 import { DESKTOP_PINNED_SECTION_ID } from '../../server/desktop-thread-pins.js';
 import { GatewayRemoteServices } from '../../server/gateway-remote-services.js';
+import { SidebarSummaryIndex } from '../../server/sidebar-summary-index.js';
 import { HOSTED_SESSION_ID, HttpSessions } from '../../server/http-session.js';
 import { TurnChangeHistory } from '../../server/turn-change-history.js';
 import { rpcSignatureInput } from '../../server/rpc-replay.js';
@@ -143,7 +144,9 @@ it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后�
         const index = projects.indexOf(cwd);
         return { data: index < 0 ? [] : [{ id: String(index), name: `第 ${round} 轮会话`, cwd }], nextCursor: null };
       }
-      case 'thread/loaded/list': return { data: [], nextCursor: null };
+      case 'thread/loaded/list': return { data: round === 1 ? ['sidebar-branch'] : [], nextCursor: null };
+      case 'thread/read': return { thread: { id: 'sidebar-branch', attachedToThreadId: '0',
+        status: { type: round === 1 ? 'active' : 'idle' }, turns: ['private'] } };
       case 'model/list': return { data: [{ model: `model-${round}` }] };
       case 'account/rateLimits/read': return { rateLimits: { usedPercent: round } };
     }
@@ -181,6 +184,8 @@ it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后�
     const first = await connect('first-browser');
     await vi.waitFor(async () => expect(await first([])).toMatchObject({
       projectState: { projects: expect.arrayContaining(projects) }, pins: { threads: [] }, summaries: [],
+      sidechatSummaries: [{ id: 'sidebar-branch', attachedToThreadId: '0', status: { type: 'active' } }],
+      sidechatSummariesRevision: expect.any(Number),
       models: [{ model: 'model-1' }], rateLimits: { rateLimits: { usedPercent: 1 } }, view: { pages: [] },
     }));
     expect(f.frames.filter(frame => frame.method === 'thread/list' && frame.params.cwd)).toHaveLength(0);
@@ -205,6 +210,12 @@ it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后�
 
     await vi.advanceTimersByTimeAsync(20_000);
     round = 2;
+    const summaryEvents = vi.spyOn(SidebarSummaryIndex.prototype, 'observe');
+    try {
+      const completed = { method: 'thread/status/changed', params: { threadId: 'sidebar-branch', status: { type: 'idle' } } };
+      f.prompts.get('codex-mobile-follow-ups')!(completed);
+      await until(() => summaryEvents.mock.calls.some(([message]) => message.params?.threadId === 'sidebar-branch'));
+    } finally { summaryEvents.mockRestore(); }
     const beforeManual = modelReads();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -224,7 +235,12 @@ it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后�
       holdManual.mockRestore();
       release();
     }
-    expect(await manual).toMatchObject({ models: [{ model: 'model-2' }] });
+    const refreshed = await manual;
+    expect(refreshed).toMatchObject({
+      models: [{ model: 'model-2' }], summaries: [],
+      sidechatSummaries: [{ id: 'sidebar-branch', attachedToThreadId: '0', status: { type: 'idle' } }],
+    });
+    expect(refreshed.sidechatSummariesRevision).toBeGreaterThan(snapshots[0].sidechatSummariesRevision);
     round = 3;
     await vi.advanceTimersByTimeAsync(29_999);
     expect((await cold([ours, missing])).models).toEqual([{ model: 'model-2' }]);

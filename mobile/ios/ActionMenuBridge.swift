@@ -55,7 +55,8 @@ final class CodexMobileActionMenuBridge: NSObject, WKScriptMessageHandler, UIAda
                 if entry["disabled"] as? Bool == true { attributes.insert(.disabled) }
                 if entry["destructive"] as? Bool == true { attributes.insert(.destructive) }
                 let icon = entry["icon"] as? String ?? ""
-                return UIAction(title: title, image: UIImage(systemName: icons[icon] ?? icon), attributes: attributes) { [weak self] _ in
+                return UIAction(title: title, image: Self.actionImage(symbol: icons[icon] ?? icon,
+                    running: entry["running"] as? Bool == true, unread: entry["isUnread"] as? Bool == true), attributes: attributes) { [weak self] _ in
                     self?.select(entry, requestID: id)
                 }
             }
@@ -80,6 +81,18 @@ final class CodexMobileActionMenuBridge: NSObject, WKScriptMessageHandler, UIAda
         } else {
             presentLegacyMenu(entries, requestID: id, anchor: anchor, webView: webView)
         }
+    }
+
+    static func actionImage(symbol: String, running: Bool, unread: Bool) -> UIImage? {
+        guard running || unread else { return UIImage(systemName: symbol) }
+        guard running else { return UIImage(systemName: "circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 6)) }
+        let spinner = UIImage(systemName: "progress.indicator")
+        guard unread else { return spinner }
+        return UIGraphicsImageRenderer(size: CGSize(width: 26, height: 16)).image { _ in
+            spinner?.draw(in: CGRect(x: 0, y: 0, width: 16, height: 16))
+            UIColor.label.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 20, y: 5, width: 6, height: 6)).fill()
+        }.withRenderingMode(.alwaysTemplate)
     }
 
     private func presentLegacyMenu(_ entries: [[String: Any]], requestID id: String, anchor: CGRect, webView: WKWebView) {

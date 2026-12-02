@@ -20,7 +20,9 @@ vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManag
    }
    if (method === 'thread/list' && params?.attachedToThreadId) return { data: boundary.officialThreads.filter(thread => !thread.archived), nextCursor: null };
    if (method === 'thread/list') return {data:boundary.threadList,nextCursor:null};
-   if (method === 'mobile/sidebar/summaries') return { data: boundary.threadList };
+   if (method === 'mobile/sidebar/summaries') return { data: boundary.threadList, sidechats: params.includeSidechats ? boundary.officialThreads
+     .filter(thread => thread.attachedToThreadId && !thread.archived && (thread.status?.type === 'active' || params.threadIds.includes(thread.id)))
+     .map(({ id, attachedToThreadId, status }) => ({ id, attachedToThreadId, status })) : undefined };
    if (method === 'mobile/sidebar/projectless') return { data: boundary.threadList.filter(thread => params.threadIds.includes(thread.id)), nextCursor: null };
    if (method === 'skills/list' && boundary.quoteCatalog) return {data:[{cwd:null,skills:[{name:'private-skill',path:'/skills/private/SKILL.md',description:'test',scope:'user',enabled:true}]}]};
    if (method === 'plugin/installed' && boundary.quoteCatalog) return {marketplaces:[{name:'test',plugins:[{id:'private-plugin',name:'private-plugin',installed:true,enabled:true,availability:'AVAILABLE'}]}]};
@@ -149,6 +151,73 @@ it('手机与电脑使用同一个已关联 Sidechat ID，重启后仍可继续�
  expect(boundary.requests).toContainEqual({ method: 'thread/archive', params: { threadId: external.id } });
  expect(posts.at(-1).sidechatActions.map((action: any) => action.id)).not.toContain('sidechat:desktop-side');
  expect(external.turns).toHaveLength(2);
+});
+
+it('冷启动汇总分支状态，主会话和每个分支独立标为已读', async () => {
+ const parentId = 'sent-thread';
+ const first = { ...officialThread(parentId), id: 'running-side', name: '运行分支', status: { type: 'active' }, turns: [] };
+ const second = { ...officialThread(parentId), id: 'unread-side', name: '未读分支', status: { type: 'idle' }, turns: [] };
+ boundary.threadList = [{ id: parentId, name: '主聊天', cwd: '/work' }];
+ boundary.officialThreads = [first, second];
+ localStorage.setItem('codex-mobile:unread:a', JSON.stringify([second.id]));
+ await setup();
+ const rows = () => posts.at(-1)?.groups.flatMap((group: any) => group.allItems ?? group.items) ?? [];
+ const row = () => rows().find((item: any) => item.threadId === parentId);
+ const branch = (id: string) => posts.at(-1)?.sidechatActions.find((item: any) => item.id === `sidechat:${id}`);
+ const notify = (method: string, params: Record<string, unknown>) => boundary.options.onNotification('a', { method, params });
+ await waitFor(() => expect(row()).toMatchObject({ running: false, isUnread: false, sidechatRunning: true, sidechatUnread: true }));
+ expect(rows().map((item: any) => item.threadId)).not.toContain(first.id);
+ await act(async () => command('open-parent-for-status', 'thread.open', { backendId: 'a', threadId: parentId }));
+ await waitFor(() => expect(branch(first.id)).toMatchObject({ title: first.name, running: true, isUnread: false }));
+ expect(branch(second.id)).toMatchObject({ title: second.name, running: false, isUnread: true });
+ expect(posts.at(-1).busy).toBe(false);
+ first.status = { type: 'idle' };
+ await act(async () => command('refresh-ended-side', 'navigation.refresh'));
+ await waitFor(() => expect(branch(first.id).running).toBe(false));
+ expect(row()).toMatchObject({ sidechatRunning: false, sidechatUnread: true });
+ first.status = { type: 'active' };
+ await act(async () => command('refresh-active-side', 'navigation.refresh'));
+ await waitFor(() => expect(branch(first.id).running).toBe(true));
+
+
+ await act(async () => {
+  first.status = { type: 'idle' };
+  const final = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: '分支回答' };
+  notify('item/completed', { threadId: first.id, turnId: 'side-turn', item: final });
+  notify('turn/completed', { threadId: first.id, turn: { id: 'side-turn', status: 'completed', items: [final] } });
+ });
+ await waitFor(() => expect(row()).toMatchObject({ sidechatRunning: false, sidechatUnread: true }));
+ expect(branch(first.id)).toMatchObject({ title: first.name, running: false, isUnread: true });
+
+ await act(async () => command('read-first-side', 'sidechat.open', { contextId: posts.at(-1).contextId, id: first.id }));
+ await waitFor(() => expect(posts.at(-1).threadId).toBe(first.id));
+ expect(row().sidechatUnread).toBe(true);
+ expect(branch(second.id).isUnread).toBe(true);
+ await act(async () => command('read-second-side', 'sidechat.open', { contextId: posts.at(-1).contextId, id: second.id }));
+ await waitFor(() => expect(posts.at(-1).threadId).toBe(second.id));
+ expect(row().sidechatUnread).toBeUndefined();
+ expect(branch(first.id).isUnread).toBe(false);
+});
+
+it('网页在主会话行及分支菜单显示图标，分支标题不拼接状态', async () => {
+ const parentId = 'sent-thread';
+ const side = { ...officialThread(parentId), id: 'desktop-side', name: '状态分支', status: { type: 'active' }, turns: [] };
+ boundary.threadList = [{ id: parentId, name: '主聊天', cwd: '/work' }];
+ boundary.officialThreads = [side];
+ localStorage.setItem('codex-mobile:unread:a', JSON.stringify([side.id]));
+ await setup(false);
+ const parent = await screen.findByRole('button', { name: /主聊天/ });
+ await waitFor(() => {
+  expect(parent.querySelector('.running-spinner')).not.toBeNull();
+  expect(parent.querySelector('.thread-unread-dot')).not.toBeNull();
+ });
+ fireEvent.click(parent);
+ await waitFor(() => expect(boundary.requests.some(request => request.method === 'thread/list' && request.params.attachedToThreadId === parentId)).toBe(true));
+ fireEvent.click(await screen.findByRole('button', { name: '会话操作' }));
+ const action = await screen.findByRole('button', { name: /状态分支/ });
+ expect(action.textContent).toBe(side.name);
+ expect(action.querySelector('.running-spinner')).not.toBeNull();
+ expect(action.querySelector('.thread-unread-dot')).not.toBeNull();
 });
 
 it.each(['旧版 Codex', '旧版主聊天'])('在%s上明确提示，不创建临时或普通分叉', async reason => {

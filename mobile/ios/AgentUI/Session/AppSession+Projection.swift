@@ -80,6 +80,8 @@ extension AppSession {
                 if thread.project == "" || thread.project == "无项目" || thread.project == "No project" { thread.project = nil }
                 thread.isPinned = item.isPinned ?? (group.category == "pinned")
                 thread.isUnread = item.isUnread ?? false
+                thread.sidechatRunning = item.sidechatRunning
+                thread.sidechatUnread = item.sidechatUnread
                 thread.phase = item.running == true ? .running : .idle
                 if listed[id] == nil { ordered.append(id) }; listed[id] = thread
             }

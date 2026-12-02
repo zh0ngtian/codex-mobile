@@ -1596,6 +1596,14 @@ final class AgentAppUITests: XCTestCase {
         defer { app.terminate() }
         let actions = app.buttons["conversation.actions"]
         XCTAssertTrue(actions.waitForExistence(timeout: 10))
+        app.buttons["会话列表"].tap()
+        let main = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "对话界面回归")).firstMatch
+        XCTAssertTrue(main.waitForExistence(timeout: 5))
+        XCTAssertTrue(main.label.contains("正在执行"))
+        XCTAssertTrue(main.label.contains("未读"))
+        captureConversation("Sidechat主会话双状态", app: app)
+        app.swipeLeft()
+        XCTAssertTrue(actions.waitForExistence(timeout: 5))
         actions.tap()
         let menu = app.collectionViews.firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 6), app.debugDescription)
@@ -1612,7 +1620,10 @@ final class AgentAppUITests: XCTestCase {
 
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.75)).tap()
         actions.tap()
-        XCTAssertTrue(menu.buttons["Sidechat 1 · 执行中"].waitForExistence(timeout: 5), "重开菜单应读取当前分支状态")
+        XCTAssertTrue(menu.buttons["Sidechat 1"].waitForExistence(timeout: 5), "分支标题应独立于运行状态")
+        XCTAssertFalse(menu.buttons["Sidechat 1 · 执行中"].exists)
+        XCTAssertTrue(menu.buttons["Sidechat 3"].exists)
+        captureConversation("Sidechat分支状态图标", app: app)
         for _ in 0..<4 { menu.swipeUp() }
         XCTAssertTrue(last.isHittable)
         last.tap()

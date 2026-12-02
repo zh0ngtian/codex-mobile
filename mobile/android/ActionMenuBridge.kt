@@ -4,6 +4,13 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.drawable.BitmapDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ImageSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -43,7 +50,15 @@ class ActionMenuBridge(private val activity: Activity, private val webView: WebV
             popup = menu
             for (index in 0 until actions.length()) {
                 val action = actions.getJSONObject(index)
-                menu.menu.add(0, index, index, action.optString("title")).isEnabled = !action.optBoolean("disabled")
+                val title = action.optString("title")
+                val running = action.optBoolean("running")
+                val unread = action.optBoolean("isUnread")
+                val label: CharSequence = if (running || unread) {
+                    val text = SpannableString("\uFFFC  $title")
+                    text.setSpan(ImageSpan(statusIcon(running, unread, density)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    text
+                } else title
+                menu.menu.add(0, index, index, label).isEnabled = !action.optBoolean("disabled")
             }
             menu.setOnMenuItemClickListener { selected ->
                 val action = actions.getJSONObject(selected.itemId)
@@ -62,6 +77,29 @@ class ActionMenuBridge(private val activity: Activity, private val webView: WebV
             }
             webView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             menu.show()
+        }
+    }
+
+    private fun statusIcon(running: Boolean, unread: Boolean, density: Float): BitmapDrawable {
+        val width = if (running && unread) 27 else 20
+        val bitmap = Bitmap.createBitmap((width * density).toInt(), (20 * density).toInt(), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.scale(density, density)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xff1976f3.toInt()
+            strokeWidth = 2f
+            strokeCap = Paint.Cap.ROUND
+        }
+        if (running) {
+            paint.style = Paint.Style.STROKE
+            canvas.drawArc(2f, 3f, 16f, 17f, -70f, 280f, false, paint)
+        }
+        if (unread) {
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(if (running) 23f else 10f, 10f, 3f, paint)
+        }
+        return BitmapDrawable(activity.resources, bitmap).apply {
+            setBounds(0, 0, bitmap.width, bitmap.height)
         }
     }
 

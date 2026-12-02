@@ -94,10 +94,11 @@ struct SidebarActivitySummary: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if conversations.contains(where: { $0.phase == .running }) {
+            if running {
                 ProgressView().progressViewStyle(.circular).controlSize(.mini)
                     .tint(.secondary).frame(width: 12, height: 12).padding(.leading, 2)
-            } else if unreadCount > 0 {
+            }
+            if conversations.contains(where: { $0.sidechatUnread == true }) || (!running && unreadCount > 0) {
                 UnreadIndicator(isUnread: true).frame(width: 12, height: 12)
             }
             if pendingCount > 0 {
@@ -109,7 +110,8 @@ struct SidebarActivitySummary: View {
         .accessibilityLabel(preferences.text("\(pendingCount) 项待处理，\(unreadCount) 个未读", "\(pendingCount) pending, \(unreadCount) unread"))
     }
 
-    private var unreadCount: Int { conversations.filter(\.isUnread).count }
+    private var running: Bool { conversations.contains { $0.phase == .running || $0.sidechatRunning == true } }
+    private var unreadCount: Int { conversations.filter { $0.isUnread || $0.sidechatUnread == true }.count }
     private var pendingCount: Int {
         let ids = Set(conversations.map(\.id))
         return session.approvals.filter { ids.contains($0.conversationID) }.count + session.questions.filter { ids.contains($0.conversationID) }.count

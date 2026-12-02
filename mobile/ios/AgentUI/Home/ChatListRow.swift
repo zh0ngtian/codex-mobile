@@ -37,7 +37,8 @@ struct ChatListRow: View {
                                     .padding(.top, 6)
                                     .accessibilityHidden(true)
                             }
-                        } else if conversation.isUnread {
+                        }
+                        if conversation.sidechatUnread == true || (conversation.isUnread && (!showsStatusMarker || (showsRunningSpinner && conversation.phase == .idle))) {
                             UnreadIndicator(isUnread: true)
                                 .frame(width: 12, height: 12).padding(.top, 3)
                         }
@@ -83,10 +84,10 @@ struct ChatListRow: View {
     }
     private var hasTrailingActivity: Bool { conversation.phase == .running }
     private var showsRunningSpinner: Bool {
-        conversation.phase == .running && session.device(conversation.deviceID).map { $0.enabled && $0.connection == .connected } == true
+        (conversation.phase == .running || conversation.sidechatRunning == true) && session.device(conversation.deviceID).map { $0.enabled && $0.connection == .connected } == true
     }
     private var showsStatusMarker: Bool {
-        conversation.phase != .idle || session.device(conversation.deviceID)?.connection != .connected
+        showsRunningSpinner || conversation.phase != .idle || session.device(conversation.deviceID)?.connection != .connected
     }
     private var statusColor: Color {
         if let device = session.device(conversation.deviceID) {
@@ -118,7 +119,8 @@ struct ChatListRow: View {
         var parts = [conversation.title]
         if let statusTitle { parts.append(statusTitle) }
         let unreadTitle = preferences.text("未读", "Unread")
-        if conversation.isUnread && statusTitle != unreadTitle { parts.append(unreadTitle) }
+        if showsRunningSpinner && conversation.sidechatRunning == true { parts.append(preferences.text("正在执行", "Working")) }
+        if (conversation.isUnread || conversation.sidechatUnread == true) && statusTitle != unreadTitle { parts.append(unreadTitle) }
         if pendingCount > 0 { parts.append(preferences.text("\(pendingCount) 项待处理", "\(pendingCount) pending")) }
         return parts.joined(separator: preferences.text("，", ", "))
     }

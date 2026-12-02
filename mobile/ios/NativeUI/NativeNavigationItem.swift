@@ -15,6 +15,8 @@ struct NativeNavigationItem: Codable, Identifiable {
     var isPinned: Bool? = nil
     var isUnread: Bool? = nil
     var running: Bool? = nil
+    var sidechatRunning: Bool? = nil
+    var sidechatUnread: Bool? = nil
     var timestamp: Double? = nil
     var inputText: String? = nil
     var queueState: String? = nil

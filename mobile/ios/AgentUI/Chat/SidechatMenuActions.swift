@@ -5,7 +5,8 @@ extension ConversationMenuActions {
         let contextID = session.nativeSnapshot.contextId
         return (session.nativeSnapshot.sidechatActions ?? []).map { action in
             Action(id: action.id, title: action.title ?? "Sidechat", symbol: sidechatSymbol(action.command?.name),
-                   disabled: action.disabled == true, destructive: action.command?.name == "sidechat.close") {
+                   disabled: action.disabled == true, destructive: action.command?.name == "sidechat.close",
+                   running: action.running == true, unread: action.isUnread == true) {
                 guard session.selectedConversationID == conversationID,
                       session.nativeSnapshot.contextId == contextID,
                       let current = session.nativeSnapshot.sidechatActions?.first(where: { $0.id == action.id }),

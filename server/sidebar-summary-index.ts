@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { attachedThreadParentId } from "./official-sidechat.js";
 import { isVisibleThread } from "./thread-visibility.js";
 
 type Thread = Record<string, any>;
@@ -9,8 +10,9 @@ type Entry = { thread?: Thread | null; dirty: boolean; revision: number; pending
 type Scope = { threadIds: string[]; excludedThreadIds?: string[]; fixedExcludedThreadIds?: string[] };
 type Page = { epoch: string; scope: string; expires: number; ids: string[] };
 const running = (thread: Thread) => (thread.status?.type ?? thread.status) === "active";
-const listable = (thread: Thread) => isVisibleThread(thread) && thread.archived !== true &&
+const unarchived = (thread: Thread) => thread.archived !== true &&
   !(typeof thread.path === "string" && /(?:^|[\\/])archived_sessions(?:[\\/]|$)/.test(thread.path));
+const listable = (thread: Thread) => isVisibleThread(thread) && unarchived(thread);
 const timestamp = (thread: Thread) => Number(thread.recencyAt ?? thread.updatedAt ?? thread.createdAt ?? 0);
 const compare = (a: Thread, b: Thread) => timestamp(b) - timestamp(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
@@ -153,14 +155,20 @@ export class SidebarSummaryIndex {
     return pending;
   }
 
-  async summaries(params: { threadIds: string[]; includeRunning: boolean }, context?: SidebarRequestContext) {
+  async summaries(params: { threadIds: string[]; includeRunning: boolean; includeSidechats?: boolean }, context?: SidebarRequestContext) {
     const epoch = this.epoch;
     const explicit = new Set(params.threadIds);
     const ids = new Set([...explicit, ...(params.includeRunning ? await this.loaded(epoch, context) : [])]);
     const threads = await Promise.all([...ids].map(id => this.read(id, epoch, context)));
     this.checkEpoch(epoch); context?.assertCurrent();
-    return { data: threads.filter((thread): thread is Thread => !!thread && listable(thread) &&
-      (explicit.has(thread.id) || running(thread))).sort(compare) };
+    const selected = threads.filter((thread): thread is Thread => !!thread &&
+      (explicit.has(thread.id) || running(thread)));
+    return {
+      data: selected.filter(listable).sort(compare),
+      ...(params.includeSidechats ? { sidechats: selected.filter(thread =>
+        unarchived(thread) && attachedThreadParentId(thread),
+      ).map(({ id, attachedToThreadId, status }) => ({ id, attachedToThreadId, status })) } : {}),
+    };
   }
 
   async projectless(params: Scope & { cursor?: string | null }, context?: SidebarRequestContext) {
@@ -203,7 +211,8 @@ export function validSidebarParams(method: string, params: any) {
   if (!params || typeof params !== "object" || Array.isArray(params)) return false;
   const ids = (value: any) => Array.isArray(value) && value.every(id => typeof id === "string" && id.length > 0 && id.length <= 1024);
   if (!ids(params.threadIds)) return false;
-  if (method === "mobile/sidebar/summaries") return typeof params.includeRunning === "boolean";
+  if (method === "mobile/sidebar/summaries") return typeof params.includeRunning === "boolean" &&
+    (params.includeSidechats === undefined || typeof params.includeSidechats === "boolean");
   return [params.excludedThreadIds, params.fixedExcludedThreadIds].every(value => value === undefined || ids(value)) &&
     (params.cursor == null || typeof params.cursor === "string");
 }

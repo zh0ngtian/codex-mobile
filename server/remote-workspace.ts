@@ -30,6 +30,8 @@ export type RemoteWorkspaceSnapshot = {
   projectState?: CodexProjectState;
   pins?: { revision: number; threads: Thread[] };
   summaries?: Thread[];
+  sidechatSummaries?: Thread[];
+  sidechatSummariesRevision?: number;
   models?: Record<string, any>[];
   rateLimits?: Record<string, any>;
   view?: WorkspaceView;
@@ -161,6 +163,7 @@ export class RemoteWorkspace {
     return {
       ...state.base,
       summaries: state.base.summaries?.filter(thread => isThreadRunning(thread.status) || prioritized.has(String(thread.id))),
+      sidechatSummaries: state.base.sidechatSummaries?.filter(thread => isThreadRunning(thread.status) || prioritized.has(thread.id)),
       view: { revision: view.revision, pages, ungrouped: groups?.projects.includes("") ? view.pages.get("")?.threads : undefined },
       ...(failures.length ? { failedProjects: failures } : {}),
     };
@@ -281,14 +284,19 @@ export class RemoteWorkspace {
       assertCurrent();
       base.pins = { revision: ++this.revision, threads };
     });
-    const previouslyRunning = (base.summaries ?? []).filter(thread => isThreadRunning(thread.status)).map(thread => String(thread.id));
+    const previouslyRunning = [...(base.summaries ?? []), ...(base.sidechatSummaries ?? [])]
+      .filter(thread => isThreadRunning(thread.status)).map(thread => String(thread.id));
     const summaries = request("mobile/sidebar/summaries", {
       threadIds: [...new Set([...previouslyRunning, ...active.flatMap(selection => selection.prioritized)])].sort(),
-      includeRunning: true,
-    }).then(({ data }) => {
+      includeRunning: true, includeSidechats: true,
+    }).then(({ data, sidechats }) => {
       assertCurrent();
       if (Array.isArray(data)) {
         base.summaries = data;
+        if (Array.isArray(sidechats)) {
+          base.sidechatSummaries = sidechats;
+          base.sidechatSummariesRevision = ++this.revision;
+        }
         state.previousRunning = new Set(previouslyRunning);
       }
     });

@@ -401,6 +401,11 @@ final class AgentConversationFixture {
 
         let sidechatScrollFixture = ProcessInfo.processInfo.arguments.contains("--agent-sidechat-scroll-fixture")
         if sidechatScrollFixture {
+            value.groups = [NativeGroup(id: "sidechat-fixture-parent", title: "置顶", items: [
+                NativeNavigationItem(id: "sidechat-fixture-main", title: value.title, command: NativeCommand(name: "thread.open", params: [
+                    "backendId": .string("conversation-ui-device"), "threadId": .string("conversation-ui-thread")
+                ]), isPinned: true, sidechatRunning: true, sidechatUnread: true),
+            ], category: "pinned")]
             value.sidechatActions = [NativePanelItem(id: "sidechat-create", kind: "action", title: "新建 Sidechat", command: NativeCommand(name: "sidechat.create"))] +
                 (1...18).map { number in
                     let id = "sidechat-fixture-\(number)"
@@ -412,12 +417,15 @@ final class AgentConversationFixture {
         store.sendCommand = { [weak self] command in self?.dispatch(command) }
         publish()
         if sidechatScrollFixture {
+            snapshot.sidechatActions?[3].isUnread = true
+            snapshot.sidechatActions?[3].running = true
+            publish()
             Task { [weak self] in
                 for tick in 1...35 {
                     try? await Task.sleep(for: .seconds(1))
                     guard let self, self.snapshot.threadId == "conversation-ui-thread" else { return }
-                    if tick == 12 { self.snapshot.sidechatActions?[1].title = "Sidechat 1 · 执行中" }
-                    self.snapshot.sidechatActions?[2].title = tick.isMultiple(of: 2) ? "Sidechat 2 · 执行中" : "Sidechat 2"
+                    if tick == 12 { self.snapshot.sidechatActions?[1].running = true }
+                    self.snapshot.sidechatActions?[2].isUnread = tick.isMultiple(of: 2)
                     self.publish()
                 }
             }

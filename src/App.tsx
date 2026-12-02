@@ -12,7 +12,7 @@ import { createOfficialSidechat, listOfficialSidechats, officialSidechatFromResu
 import { attachedThreadParentId } from '../server/official-sidechat';
 import { markLoadProfile } from './diagnostics/conversation-load-profile';
 import { NativeSwitchBoundary, useNativeSwitch, useSwitchRegistry, useSwitchWorkspace } from './native-ui/switch-context';
-import { emptyNativeSnapshot } from './native-ui/protocol';
+import { emptyNativeSnapshot, type NativePanelItem } from './native-ui/protocol';
 import { useNativeConfirmation } from './native-ui/confirmation';
 import { useNativeNavigation, useNativeRuntimeOwner, useNativeWorkspace } from "./native-ui/adapters";
 import { useNativeConversationAdapter } from "./native-ui/workspace-adapter";
@@ -310,6 +310,7 @@ interface BackendThreadSnapshot {
   backendId: string;
   conversationProject?: string;
   threads: AnyRecord[];
+  sidechatAttention: Record<string, { sidechatRunning: boolean; sidechatUnread: boolean }>;
   projects: string[];
   projectlessThreadIds: string[];
   projectThreadStates: Record<string, ProjectThreadLoadState>;
@@ -386,10 +387,16 @@ function BackendWorkspace({
   const isRemote = backend.gatewayMode === "remote";
   const settingsNamespace = transportNamespace(backend);
   const [sidechats] = useState(() => new SidechatSessions(backend.id, window.localStorage));
-  const [, setSidechatRevision] = useState(0);
+  const [sidechatRevision, setSidechatRevision] = useState(0);
+  const sidechatUnreadRef = useRef(new Set<string>());
+  const sidechatCompletionRef = useRef(new FinalAnswerCompletionTracker());
   const sidechatRestoredRef = useRef(false);
   const sidechatParentsRef = useRef(new Map<string, AnyRecord>());
   const officialSidechatsRef = useRef(new Map<string, AnyRecord[]>());
+  const sidebarSidechatSummariesRef = useRef(new Map<string, AnyRecord>());
+  const officialSidechatActivityRef = useRef(0);
+  const archivedSidechatIdsRef = useRef(new Set<string>());
+  const officialSidechatListedParentsRef = useRef(new Set<string>());
   const officialSidechatReadRef = useRef<{ client: AppServerClient; parentId: string; interactive: boolean; promise: Promise<void> } | null>(null);
   const creatingOfficialSidechatsRef = useRef(new Set<string>());
   const archivingOfficialSidechatsRef = useRef(new Set<string>());
@@ -777,9 +784,14 @@ function BackendWorkspace({
     writeUnreadThreadIds(localStorage, backend.id, ids);
   };
   const markThreadRead = (threadId: string) => {
+    if (sidechatUnreadRef.current.delete(threadId)) setSidechatRevision(value => value + 1);
     const unread = readLocalUnread();
     if (!unread.delete(threadId)) return;
     writeLocalUnread(unread);
+    if (officialSidechatParentOf(threadId)) {
+      setSidechatRevision(value => value + 1);
+      return;
+    }
     setThreads((current) =>
       current.map((thread) =>
         String(thread.id) === threadId
@@ -799,6 +811,10 @@ function BackendWorkspace({
     const unread = readLocalUnread();
     unread.add(threadId);
     writeLocalUnread(unread);
+    if (officialSidechatParentOf(threadId)) {
+      setSidechatRevision(value => value + 1);
+      return;
+    }
     setThreads((current) =>
       current.map((thread) =>
         String(thread.id) === threadId
@@ -821,7 +837,7 @@ function BackendWorkspace({
   if (!threadRefreshRef.current) threadRefreshRef.current = createLatestClientRefresh<AppServerClient>();
   const cachedWorkspaceRefresh = useRef<ReturnType<typeof createLatestClientRefresh<AppServerClient>> | null>(null);
   if (!cachedWorkspaceRefresh.current) cachedWorkspaceRefresh.current = createLatestClientRefresh<AppServerClient>();
-  const cachedWorkspaceRevisions = useRef<{ client?: AppServerClient; pins?: number; view?: number; selection?: string }>({});
+  const cachedWorkspaceRevisions = useRef<{ client?: AppServerClient; pins?: number; view?: number; selection?: string; sidechats?: number }>({});
   const refreshWorkspaceOnReady = useRef(false);
   const [threadListRefreshing, setThreadListRefreshing] = useState(false);
   const [projectLoadedCounts, setProjectLoadedCounts] = useState<Record<string, number>>({});
@@ -1120,6 +1136,7 @@ function BackendWorkspace({
       const refreshSequence = refreshSequenceRef.current;
       try {
         const current = cachedWorkspaceRevisions.current;
+        const sidechatActivity = officialSidechatActivityRef.current;
         const snapshot = await client.request<RemoteWorkspaceSnapshot>("mobile/workspace/read",
           refresh ? { ...selection, refresh: true } : selection,
           { priority: refresh || current.client !== client ? "foreground" : "background-visible" });
@@ -1127,12 +1144,17 @@ function BackendWorkspace({
         if (!refresh && (threadRefreshRef.current!.pending(client) || refreshSequence !== refreshSequenceRef.current)) return;
         if (snapshot.models) applyRemoteModelCatalog(snapshot.models);
         if (snapshot.rateLimits) setRateLimits(snapshot.rateLimits);
-        const { projectState, pins, view, summaries, failedProjects } = snapshot;
+        const { projectState, pins, view, summaries, sidechatSummaries, sidechatSummariesRevision, failedProjects } = snapshot;
         if (!projectState) return;
         if (current.client !== client) {
           current.client = client;
           current.pins = undefined;
           current.view = undefined;
+          current.sidechats = undefined;
+        }
+        if (sidechatSummaries && current.sidechats !== sidechatSummariesRevision) {
+          current.sidechats = sidechatSummariesRevision;
+          applySidebarSidechatSummaries(sidechatSummaries, sidechatActivity);
         }
         const projectlessIds = applyProjectState(client, projectState);
         if (pins && pins.revision !== current.pins) {
@@ -1210,6 +1232,8 @@ function BackendWorkspace({
           throw reason;
         }
         const collapsed = readCollapsedProjectKeys(window.localStorage);
+        const sidechatActivity = officialSidechatActivityRef.current;
+        const rememberedThreads = [...threadsRef.current, ...[...officialSidechatsRef.current.values()].flat()];
         await threadListLoaderRef.current!.load(
           client,
           directories,
@@ -1219,7 +1243,8 @@ function BackendWorkspace({
             pinnedThreadIds: [...readLocalPinned()],
             prioritizedThreadIds: [...readPrioritizedThreadIds()],
             includeRunningThreads: true,
-            rememberedRunningThreadIds: threadsRef.current.filter(thread => isThreadRunning(thread.status)).map(thread => String(thread.id)),
+            onSidechatSummaries: branches => applySidebarSidechatSummaries(branches, sidechatActivity),
+            rememberedRunningThreadIds: rememberedThreads.filter(thread => isThreadRunning(thread.status)).map(thread => String(thread.id)),
             preferredProjectCwds: [...directories, PROJECTLESS_GROUP_ID].filter(cwd =>
               !isProjectCollapsed(collapsed, backend.id, cwd)),
             expandedProjectCwds: [...directories, PROJECTLESS_GROUP_ID].filter(cwd =>
@@ -1432,11 +1457,39 @@ function BackendWorkspace({
     threads,
   ]);
 
+  const officialSidechatUnread = useMemo(
+    () => readUnreadThreadIds(localStorage, backend.id),
+    [backend.id, sidechatRevision],
+  );
+  const sidebarSidechatAttention = useMemo(() => {
+    const result: Record<string, { sidechatRunning: boolean; sidechatUnread: boolean }> = Object.create(null);
+    const add = (parentId: string, running: boolean, unread: boolean) => {
+      if (!running && !unread) return;
+      const previous = result[parentId];
+      result[parentId] = { sidechatRunning: running || !!previous?.sidechatRunning, sidechatUnread: unread || !!previous?.sidechatUnread };
+    };
+    const knownBranches = new Set<string>();
+    for (const [parentId, branches] of officialSidechatsRef.current) {
+      for (const branch of branches) {
+        knownBranches.add(branch.id);
+        add(parentId, isThreadRunning(branch.status), officialSidechatUnread.has(branch.id));
+      }
+    }
+    for (const [id, branch] of sidebarSidechatSummariesRef.current) {
+      if (!knownBranches.has(id) && !archivedSidechatIdsRef.current.has(id)) {
+        add(branch.attachedToThreadId, isThreadRunning(branch.status), officialSidechatUnread.has(id));
+      }
+    }
+    for (const side of sidechats.all()) add(side.parentId, side.busy, sidechatUnreadRef.current.has(side.id));
+    return result;
+  }, [officialSidechatUnread, sidechatRevision, sidechats]);
+
   useEffect(() => {
     onSnapshotChange({
       backendId: backend.id,
       conversationProject: active?.id ? (active.isProjectless === true ? '' : active.cwd ?? '') : undefined,
       threads,
+      sidechatAttention: sidebarSidechatAttention,
       projects,
       projectlessThreadIds,
       projectThreadStates,
@@ -1465,6 +1518,7 @@ function BackendWorkspace({
     searchError,
     searchResults,
     searchState,
+    sidebarSidechatAttention,
     threadListState,
     threads,
     projects,
@@ -1604,7 +1658,19 @@ function BackendWorkspace({
             setUploadUsageByThread(current => ({ ...current, [params.threadId]: params.usage === null ? null : mergeUploadUsage(current[params.threadId], params.usage) }));
             return;
           }
-          if (sidechats.observe(message)) {
+          const temporarySide = sidechats.get(String(params.threadId ?? ''));
+          const temporaryQueuePending = !!temporarySide?.queue.length;
+          const handledByTemporarySidechat = sidechats.observe(message);
+          const officialParent = !disposed && client === clientRef.current ? observeOfficialSidechatStatus(message.method, params) : null;
+          if (!disposed && client === clientRef.current) {
+            const temporaryTurnId = message.method === 'turn/completed' ? params.turn?.id : params.turnId;
+            if (officialParent || (temporarySide && temporarySide.turnIds.includes(temporaryTurnId))) {
+              const completion = !completionEventCatchUpRef.current && ['item/completed', 'turn/completed'].includes(message.method ?? '')
+                ? sidechatCompletionRef.current.observe(message) : null;
+              if (completion) updateSidechatUnread(completion.threadId, temporarySide, temporaryQueuePending);
+            }
+          }
+          if (handledByTemporarySidechat) {
             if (closedSide && !closedSide.closing && !sidechats.get(closedSide.id)) {
               if (String(activeRef.current?.id ?? '') === closedSide.id) {
                 openThread(sidechatParentsRef.current.get(closedSide.parentId) ?? { id: closedSide.parentId });
@@ -1617,11 +1683,16 @@ function BackendWorkspace({
           const family = sidechatFamily(activeRef.current);
           if (family && (
             (message.method === "thread/started" && attachedThreadParentId(params.thread) === family) ||
-            (["thread/archived", "thread/unarchived", "thread/name/updated", "thread/status/changed"].includes(message.method ?? "") &&
-              officialSidechatsRef.current.get(family)?.some(thread => thread.id === params.threadId))
+            (["thread/archived", "thread/unarchived", "thread/name/updated"].includes(message.method ?? "") &&
+              officialParent === family)
           )) {
             invalidateOfficialSidechatRead(family);
             void refreshOfficialSidechats(client, family).catch(() => undefined);
+          }
+          if (officialParent && typeof params.threadId === 'string') {
+            const thread = { id: params.threadId, attachedToThreadId: officialParent };
+            finalAnswerCompletionRef.current.rememberThread(thread);
+            mobileCompletionRef.current.rememberThread(thread);
           }
           questionNotificationRef.current.observe(message, completionEventCatchUpRef.current);
           if (approvalRequests.onNotification(message)) return;
@@ -2049,6 +2120,7 @@ function BackendWorkspace({
         if (disposed) return;
         if (clientRef.current !== client) {
           threadListLoaderRef.current!.invalidate();
+          officialSidechatListedParentsRef.current.clear();
           invalidateUploadUsage();
           setUploadUsageConnectionVersion(version => version + 1);
         }
@@ -2748,6 +2820,87 @@ function BackendWorkspace({
     if (activeThreadAccessMode !== 'interactive' || historyEditRef.current) throw new Error(t('当前会话只读'));
     setQuotes(current => [...current, quote]); setQuoteFocusToken(transportUuid());
   }
+  function applySidebarSidechatSummaries(branches: AnyRecord[], activityAtRequest: number) {
+    const summaries = new Map(branches.flatMap(branch =>
+      attachedThreadParentId(branch) && typeof branch.id === 'string' ? [[branch.id, branch]] : [],
+    ));
+    sidebarSidechatSummariesRef.current = summaries;
+    // 读取期间的实时事件或完整列表更新优先于摘要。
+    if (activityAtRequest === officialSidechatActivityRef.current) {
+      for (const [parentId, known] of officialSidechatsRef.current) {
+        setOfficialSidechats(parentId, known.map(branch => {
+          const summary = summaries.get(branch.id);
+          return summary?.attachedToThreadId === parentId && summary.status ? { ...branch, status: summary.status } : branch;
+        }));
+      }
+    }
+    setSidechatRevision(value => value + 1);
+  }
+
+  function officialSidechatParentOf(threadId: string) {
+    for (const [parentId, branches] of officialSidechatsRef.current) {
+      if (branches.some(branch => branch.id === threadId)) return parentId;
+    }
+    return archivedSidechatIdsRef.current.has(threadId) ? null :
+      attachedThreadParentId(sidebarSidechatSummariesRef.current.get(threadId));
+  }
+
+  function observeOfficialSidechatStatus(method: string | undefined, params: AnyRecord) {
+    if (!method || !['thread/started', 'thread/archived', 'thread/unarchived', 'thread/name/updated',
+      'thread/status/changed', 'thread/closed', 'turn/started', 'turn/completed', 'item/completed'].includes(method)) return null;
+    const started = method === 'thread/started' && params.thread;
+    const id = started?.id ?? params.threadId;
+    if (typeof id !== 'string') return null;
+    if (method === 'thread/unarchived') archivedSidechatIdsRef.current.delete(id);
+    const parentId = attachedThreadParentId(started || null) ?? officialSidechatParentOf(id);
+    if (!parentId) return null;
+    const branches = officialSidechatsRef.current.get(parentId) ?? [];
+    const branch = branches.find(thread => thread.id === id);
+    if (method === 'thread/archived') {
+      archivedSidechatIdsRef.current.add(id);
+      setSidechatRevision(value => value + 1);
+      invalidateOfficialSidechatRead(parentId);
+      setOfficialSidechats(parentId, branches.filter(thread => thread.id !== id));
+      markThreadRead(id);
+      return parentId;
+    }
+    const status = method === 'turn/started' ? { type: 'active' }
+      : method === 'turn/completed' || method === 'thread/closed' ? { type: 'idle' }
+      : method === 'thread/status/changed' ? params.status : undefined;
+    if (started && !branch) {
+      invalidateOfficialSidechatRead(parentId);
+      setOfficialSidechats(parentId, [started, ...branches]);
+    } else if (status) {
+      const known = branch ?? sidebarSidechatSummariesRef.current.get(id);
+      if (known && isThreadRunning(known.status) !== isThreadRunning(status)) {
+        invalidateOfficialSidechatRead(parentId);
+        const updated = { ...known, status };
+        setOfficialSidechats(parentId, branch ? branches.map(thread => thread === branch ? updated : thread) : [updated, ...branches]);
+      }
+    }
+    return parentId;
+  }
+
+  function updateSidechatUnread(threadId: string, temporarySide: ReturnType<SidechatSessions['get']>, temporaryQueuePending: boolean) {
+    const action = finalAnswerAttentionAction({
+      item: { type: "agentMessage", phase: "final_answer" },
+      catchingUp: false,
+      hasQueuedFollowUp: temporarySide ? temporaryQueuePending : queuedFollowUpsRef.current.some(item => item.threadId === threadId),
+      threadId,
+      activeThreadId: String(activeRef.current?.id ?? ""),
+      conversationVisible: conversationVisibleRef.current,
+      documentVisible: isClientForeground(),
+    });
+    if (action === "mark-read") markThreadRead(threadId);
+    if (action !== "mark-unread") return;
+    if (temporarySide) {
+      sidechatUnreadRef.current.add(threadId);
+      setSidechatRevision(value => value + 1);
+    } else {
+      markThreadUnread(threadId);
+    }
+  }
+
   function sidechatParent(thread: AnyRecord | null) {
     return attachedThreadParentId(thread) ?? sidechats.get(String(thread?.id ?? ''))?.parentId ?? null;
   }
@@ -2761,7 +2914,10 @@ function BackendWorkspace({
     if (previous.length !== next.length || next.some((thread, index) => {
       const old = previous[index];
       return thread.id !== old?.id || thread.name !== old?.name || isThreadRunning(thread.status) !== isThreadRunning(old?.status);
-    })) setSidechatRevision(value => value + 1);
+    })) {
+      officialSidechatActivityRef.current++;
+      setSidechatRevision(value => value + 1);
+    }
   }
   function invalidateOfficialSidechatRead(parentId: string) {
     if (officialSidechatReadRef.current?.parentId === parentId) officialSidechatReadRef.current = null;
@@ -2776,7 +2932,16 @@ function BackendWorkspace({
       !client.signal?.aborted && sidechatFamily(activeRef.current) === parentId && inForeground();
     read.promise = listOfficialSidechats(client, parentId, isCurrent, interactive).then(next => {
       if (!next || !isCurrent()) return;
-      const removed = (officialSidechatsRef.current.get(parentId) ?? []).filter(thread => !next.some(branch => branch.id === thread.id));
+      officialSidechatListedParentsRef.current.add(parentId);
+      const currentIds = new Set(next.map(branch => branch.id));
+      for (const [id, branch] of sidebarSidechatSummariesRef.current) {
+        if (branch.attachedToThreadId === parentId && !currentIds.has(id)) {
+          sidebarSidechatSummariesRef.current.delete(id);
+          archivedSidechatIdsRef.current.add(id);
+          setSidechatRevision(value => value + 1);
+        }
+      }
+      const removed = (officialSidechatsRef.current.get(parentId) ?? []).filter(thread => !currentIds.has(thread.id));
       setOfficialSidechats(parentId, next);
       const current = activeRef.current;
       if (current && attachedThreadParentId(current) === parentId &&
@@ -2784,7 +2949,11 @@ function BackendWorkspace({
         returnFromSidechat();
         setError(t('此 Sidechat 已归档或不可用'));
       }
-      for (const thread of removed) clearFamilyDraft(thread.id);
+      for (const branch of next) archivedSidechatIdsRef.current.delete(branch.id);
+      for (const thread of removed) {
+        archivedSidechatIdsRef.current.add(thread.id);
+        clearFamilyDraft(thread.id);
+      }
     }).finally(() => {
       if (officialSidechatReadRef.current === read) officialSidechatReadRef.current = null;
     });
@@ -2812,6 +2981,7 @@ function BackendWorkspace({
     const saved = familyDraftsRef.current.get(id);
     saved?.files.forEach(file => URL.revokeObjectURL(file.previewUrl));
     familyDraftsRef.current.delete(id); sidechatDraftIdsRef.current.delete(id);
+    sidechatUnreadRef.current.delete(id);
     for (const [parentId, draft] of familyDraftsRef.current) {
       if (!sidechats.get(parentId) && !sidechats.forParent(parentId).length &&
         !officialSidechatsRef.current.has(parentId) &&
@@ -2906,7 +3076,9 @@ function BackendWorkspace({
         await discardQueuedFollowUpsForThread(id);
         await client.request('thread/archive', { threadId: id });
         invalidateOfficialSidechatRead(officialParent);
+        archivedSidechatIdsRef.current.add(id);
         setOfficialSidechats(officialParent, (officialSidechatsRef.current.get(officialParent) ?? []).filter(thread => thread.id !== id));
+        markThreadRead(id);
         if (activeRef.current?.id === id) returnFromSidechat();
         clearFamilyDraft(id);
       } finally {
@@ -2977,7 +3149,7 @@ function BackendWorkspace({
       setConversationLoadState("ready");
       setConversationLoadError("");
       const family = sidechatFamily(session.thread);
-      if (family && !officialSidechatsRef.current.has(family)) {
+      if (family && !officialSidechatListedParentsRef.current.has(family)) {
         void refreshOfficialSidechats(client, family, () => sequence === openSequenceRef.current, true).catch(() => undefined);
       }
       markLoadProfile(threadId, 'state-updated');
@@ -5007,14 +5179,15 @@ function BackendWorkspace({
   const activeSidechat = sidechats.get(String(active?.id ?? ''));
   const sidechatActive = Boolean(activeSidechat || activeOfficialSidechatParent);
   const sidechatParentId = openedSidechatFamily;
-  const sidechatActions = active?.id ? [
+  const sidechatActions: NativePanelItem[] = active?.id ? [
     ...(sidechatActive ? [{ id: 'sidechat-return', kind: 'action', title: t('返回主聊天'), command: { name: 'sidechat.return', params: {} } }] : []),
     { id: 'sidechat-create', kind: 'action', title: t('新建 Sidechat'), command: { name: 'sidechat.create', params: {} } },
     ...(officialSidechatsRef.current.get(sidechatParentId) ?? []).flatMap((thread, index) => thread.id === active.id ? [] : [{
-      id: `sidechat:${thread.id}`, kind: 'action', title: ((typeof thread.name === 'string' && thread.name.trim()) || `Sidechat ${index + 1}`) + (isThreadRunning(thread.status) ? ` · ${t('执行中')}` : ''),
+      id: `sidechat:${thread.id}`, kind: 'action', title: (typeof thread.name === 'string' && thread.name.trim()) || `Sidechat ${index + 1}`,
+      running: isThreadRunning(thread.status), isUnread: officialSidechatUnread.has(thread.id),
       command: { name: 'sidechat.open', params: { id: thread.id } },
     }]),
-    ...sidechats.forParent(sidechatParentId).filter(side => side.id !== activeSidechat?.id).map(side => ({ id: `sidechat:${side.id}`, kind: 'action', title: side.thread.name + (side.busy ? ' · 执行中' : ''), command: { name: 'sidechat.open', params: { id: side.id } } })),
+    ...sidechats.forParent(sidechatParentId).filter(side => side.id !== activeSidechat?.id).map(side => ({ id: `sidechat:${side.id}`, kind: 'action', title: side.thread.name, running: side.busy, isUnread: sidechatUnreadRef.current.has(side.id), command: { name: 'sidechat.open', params: { id: side.id } } })),
     ...(sidechatActive ? [{ id: 'sidechat-close', kind: 'action', title: activeOfficialSidechatParent ? t('归档 Sidechat') : t('关闭 Sidechat'), command: { name: 'sidechat.close', params: { id: String(active.id) } } }] : []),
   ] : [];
   useEffect(() => {
@@ -5618,6 +5791,10 @@ function ConfiguredApp({
         previous &&
         previous.conversationProject === snapshot.conversationProject &&
         previous.threads === snapshot.threads &&
+        Object.keys(previous.sidechatAttention).length === Object.keys(snapshot.sidechatAttention).length &&
+        Object.entries(snapshot.sidechatAttention).every(([id, attention]) =>
+          attention.sidechatRunning === previous.sidechatAttention[id]?.sidechatRunning &&
+          attention.sidechatUnread === previous.sidechatAttention[id]?.sidechatUnread) &&
         previous.projects === snapshot.projects &&
         previous.projectlessThreadIds === snapshot.projectlessThreadIds &&
         previous.projectThreadStates === snapshot.projectThreadStates &&
@@ -5650,6 +5827,7 @@ function ConfiguredApp({
             snapshots[backend.id]?.threads ?? [],
           ]),
         ),
+        snapshots,
       ),
     [mountedBackends, snapshots],
   );
@@ -5679,6 +5857,7 @@ function ConfiguredApp({
                 ];
               }),
             ),
+            snapshots,
           )
         : [],
     [mountedBackends, normalizedQuery, snapshots],

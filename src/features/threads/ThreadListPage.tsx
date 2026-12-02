@@ -252,6 +252,7 @@ export function ThreadListPage({
     showSource: boolean,
   ) => {
     const key = managementKey(thread);
+    const running = isThreadRunning(thread.status) || thread.sidechatRunning;
     const searchSnippet = query.trim() && typeof thread.searchSnippet === "string"
       ? thread.searchSnippet.trim().replace(/\s+/g, " ")
       : "";
@@ -287,18 +288,17 @@ export function ThreadListPage({
       <span className="thread-row-title">
         <span>{titleOf(thread.thread)}</span>
       </span>
-      {isThreadRunning(thread.status) ? (
-        <span className="thread-running" aria-label={t("进行中")}>
-          <i className="running-spinner" />
-        </span>
-      ) : (
-        <span className="thread-row-meta">
-          {thread.unread && (
-            <i className="thread-unread-dot" aria-label={t("未读")} />
-          )}
+      <span className={running ? "thread-running" : "thread-row-meta"}>
+        {running && (
+          <i className="running-spinner" aria-label={t("进行中")} />
+        )}
+        {(thread.unread || thread.sidechatUnread) && (
+          <i className="thread-unread-dot" aria-label={t("未读")} />
+        )}
+        {!running && (
           <time>{relativeTime(thread.timestamp, renderNow)}</time>
-        </span>
-      )}
+        )}
+      </span>
       {showSource && (
         <small className="thread-source">
           {thread.backendName} · {thread.projectName}
@@ -483,10 +483,10 @@ export function ThreadListPage({
                           <span className="project-heading-name">{group.projectName}</span>
                           {!isExpanded && (
                             <span className="project-attention">
-                              {group.threads.some((thread) => isThreadRunning(thread.status)) && (
+                              {group.threads.some((thread) => isThreadRunning(thread.status) || thread.sidechatRunning) && (
                                 <i className="running-spinner" aria-label={t("进行中")} />
                               )}
-                              {group.threads.some((thread) => thread.unread) && (
+                              {group.threads.some((thread) => thread.unread || thread.sidechatUnread) && (
                                 <i className="thread-unread-dot" aria-label={t("未读")} />
                               )}
                             </span>

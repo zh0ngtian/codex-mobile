@@ -162,6 +162,7 @@ function OpenConversationActionMenu({
   const actions = [
     ...(sidechatOnly ? [] : thread.gatewayPendingCreation ? thread.gatewayOperationState === 'queued' ? [{ id: 'cancel-creation', label: t('取消创建'), icon: 'archive' as const, onClick: onArchive, danger: true, requiresWrite: false }] : [] : ordinaryActions),
     ...sidechatActions.map(item => ({ id: item.id, label: item.title ?? 'Sidechat', icon: 'copy' as const,
+      running: item.running, isUnread: item.isUnread,
       onClick: () => onSidechatAction?.(item.command!.name, typeof item.command?.params.id === 'string' ? item.command.params.id : undefined), requiresWrite: false, danger: item.command?.name === 'sidechat.close' })),
   ];
   const [fallback, setFallback] = useState(false);
@@ -172,6 +173,7 @@ function OpenConversationActionMenu({
       id: action.id, title: action.label, icon: action.icon,
       destructive: action.danger,
       disabled: !!pendingAction || (readOnly && action.requiresWrite),
+      running: 'running' in action && action.running, isUnread: 'isUnread' in action && action.isUnread,
       copyText: action.id === "copy" ? String(thread.id ?? "") : undefined,
       onSelect: (native) => {
         if (native && action.id === "copy") latest.current.onClose();
@@ -209,7 +211,11 @@ function OpenConversationActionMenu({
               onClick={action.onClick}
             >
               <AppIcon name={action.icon} />
-              <span>{action.label}</span>
+              <span className="conversation-action-label">
+                {action.label}
+                {'running' in action && action.running && <i className="running-spinner" aria-label={t("进行中")} />}
+                {'isUnread' in action && action.isUnread && <i className="thread-unread-dot" aria-label={t("未读")} />}
+              </span>
               {pendingAction === action.id && (
                 <i className="action-spinner" aria-hidden="true" />
               )}
