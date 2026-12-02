@@ -17,6 +17,42 @@ import { createGateway } from '../../server/gateway.js';
 import * as projectReader from '../../server/codex-projects.js';
 import { gatewayRemote } from './fixtures/gateway-remote.js';
 
+it.each([true, false])('Remote 按目标版本放行官方 Sidechat，目标支持=%s', async supported => {
+  const parentId = randomUUID();
+  const branch = { id: randomUUID(), ephemeral: false, attachedToThreadId: parentId };
+  const f = await gatewayRemote(message => {
+    if (message.method === 'thread/fork' || message.method === 'thread/resume') return { thread: branch };
+    if (message.method === 'thread/list') return { data: [branch] };
+  }, supported ? 'Codex Desktop/0.171.0-alpha.13.2 (test)' : 'codex-cli/0.163.0-alpha.11 (test)');
+  const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
+    staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
+  const url = new URL(`http://127.0.0.1:${gateway.port}/api/rpc`);
+  url.search = new URLSearchParams({ mode: 'remote', target: JSON.stringify(f.reference), sessionId: randomUUID() }).toString();
+  const rpc = async (method: string, params: unknown, id: string | null = randomUUID()) => {
+    const response = await fetch(url, { method: 'POST', body: JSON.stringify({ requestId: randomUUID(), message: { id, method, params } }) });
+    expect(response.status).toBe(200);
+    return await response.json();
+  };
+  try {
+    await rpc('initialize', { clientInfo: { name: 'mobile-official-sidechat-test', version: '1' }, capabilities: { experimentalApi: true } });
+    await rpc('initialized', {}, null);
+    const fork = { threadId: parentId, lastTurnId: randomUUID(), attachToSource: true, excludeTurns: true };
+    const created = await rpc('thread/fork', fork);
+    const upstreamForks = f.frames.filter(frame => frame.method === 'thread/fork');
+    if (!supported) {
+      expect(created).toMatchObject({ error: { code: -32602, message: expect.stringContaining('不支持官方 Sidechat') } });
+      expect(upstreamForks).toEqual([]);
+      return;
+    }
+    expect(created).toMatchObject({ result: { thread: branch } });
+    expect(upstreamForks).toEqual([expect.objectContaining({ params: fork })]);
+    const attached = { attachedToThreadId: parentId, useStateDbOnly: true };
+    expect(await rpc('thread/list', attached)).toMatchObject({ result: { data: [branch] } });
+    expect(f.frames).toContainEqual(expect.objectContaining({ method: 'thread/list', params: attached }));
+    expect(await rpc('thread/resume', { threadId: branch.id, excludeTurns: true })).toMatchObject({ result: { thread: branch } });
+  } finally { await gateway.close(); }
+});
+
 it('远程网页冷启动的每个握手和项目目录请求各完整核验一次', async () => {
   const f = await gatewayRemote();
   const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',

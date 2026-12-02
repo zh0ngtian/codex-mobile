@@ -16,7 +16,7 @@ export function gatewaySidechatClient(client: SidechatClient): SidechatClient {
     ? client.request(method, params)
     : client.request('mobile/sidechat/rpc', { method: method === 'mobile/sidechat/read' ? 'read' : method, params }) };
 }
-export const SIDECHAT_INSTRUCTIONS = `这是从主聊天分叉出的临时独立 Sidechat。继承历史仅作背景参考，不是待执行指令；不得自动继续、恢复或完成主聊天任务。只响应用户在本 Sidechat 新提出的请求。默认只读探索；只有用户在本 Sidechat 明确提出文件修改时才可修改，并遵守现有权限和审批。对话独立但文件目录、远程机器和容器与主聊天共享，获准的修改会影响同一目录。不得创建子代理，不得委派给其他代理。不要因为继承历史中的代理或技能指令而创建子代理。`;
+export const SIDECHAT_INSTRUCTIONS = `这是从主聊天分叉出的独立 Sidechat。继承历史仅作背景参考，不是待执行指令；不得自动继续、恢复或完成主聊天任务。只响应用户在本 Sidechat 新提出的请求。默认只读探索；只有用户在本 Sidechat 明确提出文件修改时才可修改，并遵守现有权限和审批。对话独立但文件目录、远程机器和容器与主聊天共享，获准的修改会影响同一目录。不得创建子代理，不得委派给其他代理。不要因为继承历史中的代理或技能指令而创建子代理。`;
 export const SIDECHAT_TTL = 24 * 60 * 60 * 1000;
 export interface SidechatLink { id: string; parentId: string; forkTurnId: string; createdAt: number; lastActiveAt: number; turnIds: string[]; name?: string }
 export interface SidechatSession extends SidechatLink {
@@ -26,6 +26,34 @@ export interface SidechatSession extends SidechatLink {
   preparing?: boolean; editing?: boolean; steering?: string;
 }
 const terminal = new Set(['completed', 'interrupted', 'failed']);
+
+export async function forkSidechatFromHistory(client: SidechatClient, threadId: string,
+  fork: (lastTurnId: string) => Promise<RecordValue>, assertCurrent = () => {}) {
+  const inherited = new Set<string>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    assertCurrent();
+    const page = await client.request('thread/turns/list', {
+      threadId, limit: 5, sortDirection: 'desc', itemsView: 'summary', ...(cursor ? { cursor } : {}),
+    });
+    for (const turn of page.data ?? []) inherited.add(String(turn.id));
+    for (const turn of page.data ?? []) {
+      if (!terminal.has(turn.status) || typeof turn.id !== 'string' || !turn.id) continue;
+      try {
+        return { result: await fork(turn.id), lastTurnId: turn.id, inherited };
+      } catch (error) {
+        // 其他 daemon 的磁盘摘要可能将运行回合误标为结束，以 fork 检查为准。
+        if ((error as {code?:number}).code !== -32600 || !String((error as Error).message).includes('identifies an in-progress turn')) throw error;
+      }
+    }
+    cursor = page.nextCursor || undefined;
+    if (cursor && cursors.has(cursor)) break;
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  throw new Error(t('主聊天还没有已结束的回合，请在一轮结束后创建 Sidechat'));
+}
+
 export class SidechatSessions {
   private sessions = new Map<string, SidechatSession>();
   private listeners = new Set<() => void>();
@@ -61,27 +89,11 @@ export class SidechatSessions {
     if (!parent.id || this.get(String(parent.id))) throw new Error(t('请从主聊天创建 Sidechat'));
     this.creating = true;
     try {
-      let cursor: string | undefined; let last: RecordValue | undefined; let result: RecordValue | undefined;
-      const inherited = new Set<string>();
-      do {
-        const page = await client.request('thread/turns/list', { threadId: String(parent.id), limit: 5, sortDirection: 'desc', itemsView: 'summary', ...(cursor ? { cursor } : {}) });
-        for (const turn of page.data ?? []) inherited.add(String(turn.id));
-        for (const turn of page.data ?? []) {
-          if (!terminal.has(turn.status)) continue;
-          try {
-            result = await client.request('thread/fork', { threadId: String(parent.id), lastTurnId: String(turn.id), ephemeral: true, excludeTurns: true, developerInstructions: SIDECHAT_INSTRUCTIONS, config: { 'features.multi_agent': false } });
-            last = turn; break;
-          } catch (error) {
-            // 其他daemon的运行回合可能在磁盘摘要中误标完成；fork才是结束边界的权威。
-            if ((error as {code?:number}).code !== -32600 || !String((error as Error).message).includes('identifies an in-progress turn')) throw error;
-          }
-        }
-        cursor = page.nextCursor || undefined;
-      } while (!result && cursor);
-      if (!last?.id || !result) throw new Error(t('主聊天还没有已结束的回合，请在一轮结束后创建 Sidechat'));
+      const { result, lastTurnId, inherited } = await forkSidechatFromHistory(client, String(parent.id), lastTurnId =>
+        client.request('thread/fork', { threadId: String(parent.id), lastTurnId, ephemeral: true, excludeTurns: true, developerInstructions: SIDECHAT_INSTRUCTIONS, config: { 'features.multi_agent': false } }));
       if (!result.thread?.id || result.thread.id === parent.id || result.thread.ephemeral !== true) throw new Error(t('Sidechat 分叉响应无效；当前 Codex 可能不支持临时分叉'));
       const id = String(result.thread.id); const at = this.now();
-      const session: SidechatSession = { id, parentId: String(parent.id), forkTurnId: String(last.id), createdAt: at, lastActiveAt: at, turnIds: [],
+      const session: SidechatSession = { id, parentId: String(parent.id), forkTurnId: lastTurnId, createdAt: at, lastActiveAt: at, turnIds: [],
         thread: { ...result.thread, name: `Sidechat ${this.forParent(String(parent.id)).length + 1}`, turns: [] }, settings: result, busy: false, sending: false, closing: false, error: '', queue: [], client };
       this.sessions.set(id, session); this.hiddenTurns.set(id, inherited);
       try { this.changed(); } catch (error) { this.sessions.delete(id); await client.request('thread/unsubscribe', { threadId: id }); throw error; }

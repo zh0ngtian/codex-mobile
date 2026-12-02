@@ -2,6 +2,7 @@ import { startLoadRpc, endLoadRpc, type LoadRpcProfile } from '../diagnostics/co
 import { t } from "../i18n";
 import type { HttpRequestPriority } from "../backends/http-request-scheduler";
 import type { DesktopProjectMembership } from "../../server/codex-projects";
+import { supportsOfficialSidechat } from "../../server/official-sidechat";
 
 const MAX_APP_SERVER_MESSAGE_BYTES = 16 * 1024 * 1024;
 
@@ -82,6 +83,7 @@ export class AppServerClient {
   /** Codex Mobile 网关协议；新接口失败按错误呈现，不退回逐条扫描。 */
   readonly sidebarIndex = true;
   remoteWorkspaceSnapshot = false;
+  officialSidechatSupported = false;
   private nextId = 1;
   private pending = new Map<number | string, PendingRequest>();
   private notificationListeners = new Set<NotificationListener>();
@@ -117,6 +119,7 @@ export class AppServerClient {
     });
     this.remoteWorkspaceSnapshot =
       (result as { gateway?: { workspaceSnapshot?: boolean } } | undefined)?.gateway?.workspaceSnapshot === true;
+    this.officialSidechatSupported = supportsOfficialSidechat((result as { userAgent?: unknown } | undefined)?.userAgent);
     await this.notify("initialized", {});
     return result;
   }

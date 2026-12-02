@@ -4,18 +4,24 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, expect, it, vi } from 'vitest';
 import { AppBootstrap } from '../../src/App';
 import { HttpOperationPendingError } from '../../src/backends/http-transport';
-const boundary = vi.hoisted(() => ({ requests: [] as Array<{ method: string; params: any }>, threadList: [] as any[], quoteCatalog: false, options: null as any, client: null as any, release: null as null | (() => void), failSend: false, immediateSend: false, nextThreadId: 'sent-thread', delayRevert: false, pendingMethod: '', releaseRevert: null as null | (() => void), rejectStart: null as null | (() => void) }));
+const boundary = vi.hoisted(() => ({ requests: [] as Array<{ method: string; params: any }>, threadList: [] as any[], officialThreads: [] as any[], officialSupported: true, legacyAlive: true, quoteCatalog: false, options: null as any, client: null as any, release: null as null | (() => void), failSend: false, immediateSend: false, nextThreadId: 'sent-thread', delayRevert: false, pendingMethod: '', releaseRevert: null as null | (() => void), rejectStart: null as null | (() => void), releaseArchive: null as null | (() => void) }));
 vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManager: class {
  constructor(private options: any) { boundary.options = options; }
  client() { return boundary.client; } socket() { return null; } close() {} reconnect() {}
  sync(backends: any[]) {
   if (!backends.length) return;
-  const client = { onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, request: async (method: string, params: any) => {
+  const client = { sidebarIndex: true, officialSidechatSupported: boundary.officialSupported, onNotification() { return () => {}; }, onThreadMetadata() { return () => {}; }, request: async (method: string, params: any) => {
    if (method === 'mobile/sidechat/rpc') { method = params.method; params = params.params; }
    boundary.requests.push({ method, params });
    if (method === 'thread/list' && params?.sectionId) return { data: [], nextCursor: null };
-   if (method === 'thread/read' && boundary.threadList.some(thread=>thread.id===params.threadId)) return {thread:boundary.threadList.find(thread=>thread.id===params.threadId)};
+   if (method === 'thread/read' || method === 'thread/resume') {
+    const stored = [...boundary.threadList, ...boundary.officialThreads].find(thread => thread.id === params.threadId);
+    return { thread: { id: params.threadId, historyMode: 'paginated', ...stored }, model: 'gpt' };
+   }
+   if (method === 'thread/list' && params?.attachedToThreadId) return { data: boundary.officialThreads.filter(thread => !thread.archived), nextCursor: null };
    if (method === 'thread/list') return {data:boundary.threadList,nextCursor:null};
+   if (method === 'mobile/sidebar/summaries') return { data: boundary.threadList };
+   if (method === 'mobile/sidebar/projectless') return { data: boundary.threadList.filter(thread => params.threadIds.includes(thread.id)), nextCursor: null };
    if (method === 'skills/list' && boundary.quoteCatalog) return {data:[{cwd:null,skills:[{name:'private-skill',path:'/skills/private/SKILL.md',description:'test',scope:'user',enabled:true}]}]};
    if (method === 'plugin/installed' && boundary.quoteCatalog) return {marketplaces:[{name:'test',plugins:[{id:'private-plugin',name:'private-plugin',installed:true,enabled:true,availability:'AVAILABLE'}]}]};
    if (method === 'threadSection/list') return { data: [{ id: '01984de2-8f74-7c91-a3b2-5c5e937cf318', name: 'Pinned' }], nextCursor: null };
@@ -25,19 +31,46 @@ vi.mock('../../src/backends/connection-manager', () => ({ BackendConnectionManag
    if (method === 'thread/start') return { thread: { id: boundary.nextThreadId, cwd: null, turns: [] }, model: 'gpt' };
    if (method === boundary.pendingMethod) throw new HttpOperationPendingError(`pending-${params.threadId}-${method}`, { id: 'pending-rpc', method, params });
    if (method === 'thread/revert' && boundary.delayRevert) return new Promise(resolve => { boundary.releaseRevert = () => resolve({ thread: { id: params.threadId, turns: [] } }); });
+   if (method === 'thread/revert') return { thread: { id: params.threadId, turns: [] } };
    if (method === 'turn/start') { const turnId = params.threadId === 'thread-b' ? 'turn-b' : 'turn-live'; if (boundary.failSend) throw new Error('真实发送失败'); if (boundary.immediateSend) return { turn: { id: turnId, status: 'inProgress', items: [] } }; return new Promise((resolve, reject) => { boundary.release = () => resolve({ turn: { id: turnId, status: 'inProgress', items: [] } }); boundary.rejectStart = () => reject(new Error('旧会话发送失败')); }); }
-   if (method === 'read') throw new Error('Sidechat 已失效');
-   if (method === 'thread/fork') return { thread: { id: `side-${boundary.requests.filter(r => r.method === 'thread/fork').length}`, cwd: '/work', ephemeral: true, turns: [{ id: 'inherited', items: [{ type: 'agentMessage', text: '不得显示的继承正文' }] }] }, model: 'gpt', reasoningEffort: 'high' };
-   if (method === 'thread/turns/list') return { data: [{ id: 'done-main', status: 'completed', items: [] }], nextCursor: null };
+   if (method === 'read') {
+    if (!boundary.legacyAlive) throw new Error('Sidechat 已失效');
+    return { thread: { id: params.threadId, cwd: '/work', ephemeral: true, turns: [] }, parentId: 'sent-thread', forkTurnId: 'done-main', model: 'gpt', reasoningEffort: 'high' };
+   }
+   if (method === 'thread/fork') {
+    const count = boundary.requests.filter(request => request.method === 'thread/fork').length;
+    if (params.ephemeral) return { thread: { id: `side-${count + 1}`, cwd: '/work', ephemeral: true, turns: [] }, model: 'gpt', reasoningEffort: 'high' };
+    const thread = { id: `side-${count}`, ...officialThread(params.threadId), turns: [] };
+    boundary.officialThreads.push(thread);
+    return { thread: { ...thread, turns: [{ id: 'inherited', items: [{ type: 'agentMessage', text: '不得显示的继承正文' }] }] }, model: 'gpt', reasoningEffort: 'high' };
+   }
+   if (method === 'thread/archive') {
+    const thread = boundary.officialThreads.find(thread => thread.id === params.threadId);
+    if (thread) thread.archived = true;
+    return new Promise(resolve => { boundary.releaseArchive = () => resolve({}); });
+   }
+   if (method === 'thread/turns/list') {
+    const branch = boundary.officialThreads.find(thread => thread.id === params.threadId);
+    return { data: branch ? [...branch.turns].reverse() : [{ id: 'done-main', status: 'completed', items: [] }], nextCursor: null };
+   }
    return { data: [], items: [], marketplaces: [], nextCursor: null };
   } };
   boundary.client = client;
+  const onNotification = this.options.onNotification;
+  this.options.onNotification = (id: string, message: unknown, source = client) => onNotification(id, message, source);
   queueMicrotask(() => { this.options.onConnection(backends[0].id, 'online'); this.options.onReady(backends[0].id, client); });
  }
 } }));
 const posts: any[] = []; let queueItems: any[] = [];
 function command(id: string, name: string, params: Record<string, unknown> = {}) { window.dispatchEvent(new CustomEvent('codex-mobile-native-command', { detail: { id, name, params } })); }
-afterEach(() => { cleanup(); boundary.requests = []; boundary.threadList = []; boundary.quoteCatalog = false; boundary.client = null; boundary.options = null; boundary.release = null; boundary.failSend = false; boundary.immediateSend = false; boundary.nextThreadId = 'sent-thread'; boundary.delayRevert = false; boundary.pendingMethod = ''; boundary.releaseRevert = null; boundary.rejectStart = null; queueItems = []; posts.length = 0; localStorage.clear(); delete (window as any).__CODEX_NATIVE_UI__; delete (window as any).webkit; delete (window as any).codexMobilePublishNativeSnapshot; vi.unstubAllGlobals(); });
+function officialThread(parentId: string) {
+ return { attachedToThreadId: parentId, historyMode: 'paginated', ephemeral: false, cwd: '/work' };
+}
+function seedLegacySidechat() {
+ const now = Date.now();
+ localStorage.setItem('codex-mobile:sidechats:a', JSON.stringify([{ id: 'side-1', parentId: 'sent-thread', forkTurnId: 'done-main', turnIds: [], createdAt: now, lastActiveAt: now }]));
+}
+afterEach(() => { cleanup(); boundary.requests = []; boundary.threadList = []; boundary.officialThreads = []; boundary.officialSupported = true; boundary.legacyAlive = true; boundary.quoteCatalog = false; boundary.client = null; boundary.options = null; boundary.release = null; boundary.failSend = false; boundary.immediateSend = false; boundary.nextThreadId = 'sent-thread'; boundary.delayRevert = false; boundary.pendingMethod = ''; boundary.releaseRevert = null; boundary.rejectStart = null; boundary.releaseArchive = null; queueItems = []; posts.length = 0; localStorage.clear(); delete (window as any).__CODEX_NATIVE_UI__; delete (window as any).webkit; delete (window as any).codexMobilePublishNativeSnapshot; vi.unstubAllGlobals(); });
 async function setup(native = true, projectState = { projects: [] as string[], projectlessThreadIds: [] as string[] }) {
  if (native) Object.assign(window, { __CODEX_NATIVE_UI__: true, webkit: { messageHandlers: { nativeUI: { postMessage() {} } } }, codexMobilePublishNativeSnapshot: (s: unknown) => posts.push(s) });
  vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
@@ -52,13 +85,91 @@ async function setup(native = true, projectState = { projects: [] as string[], p
  else await waitFor(() => expect(boundary.requests.some(request => request.method === 'model/list')).toBe(true));
  return posts.at(-1)?.contextId as string;
 }
-it('Sidechat沿真实App路由创建、隐藏历史、独立发送、返回与关闭，并拒绝旧上下文命令', async () => {
+
+it('手机与电脑使用同一个已关联 Sidechat ID，重启后仍可继续对话和归档', async () => {
+ boundary.threadList = [{ id: 'sent-thread', name: '主聊天', cwd: '/work' }];
+ const external = { ...officialThread('sent-thread'), id: 'desktop-side', name: '电脑创建的分支', turns: [{
+  id: 'desktop-turn', status: 'completed', items: [{ id: 'desktop-answer', type: 'agentMessage', text: '电脑端原有回复' }],
+ }] };
+ boundary.officialThreads = [
+  external,
+  { ...officialThread('another-parent'), id: 'unrelated-side' },
+  { id: 'ordinary-fork', forkedFromId: 'sent-thread', ephemeral: false },
+ ];
+ boundary.immediateSend = true;
+ const openMain = async () => {
+  await act(async () => command('open-shared-parent', 'thread.open', { backendId: 'a', threadId: 'sent-thread' }));
+  await waitFor(() => expect(posts.at(-1)?.sidechatActions.map((action: any) => action.id)).toContain('sidechat:desktop-side'));
+ };
+ await setup();
+ await openMain();
+ expect(posts.at(-1).sidechatActions.map((action: any) => action.id)).toEqual(['sidechat-create', 'sidechat:desktop-side']);
+ await act(async () => command('create-persistent', 'sidechat.create', { contextId: posts.at(-1).contextId }));
+ await waitFor(() => expect(posts.at(-1)?.threadId).toBe('side-1'));
+ expect(boundary.requests.find(request => request.method === 'thread/fork')?.params).toMatchObject({
+  threadId: 'sent-thread', lastTurnId: 'done-main', attachToSource: true, excludeTurns: true, threadSource: 'user',
+ });
+ expect(boundary.requests.find(request => request.method === 'thread/fork')?.params).not.toHaveProperty('ephemeral');
+ expect(posts.at(-1).messages).toEqual([]);
+ expect(posts.at(-1).sidechatParentId).toBe('sent-thread');
+ expect(localStorage.getItem('codex-mobile:sidechats:a')).toBeNull();
+
+ cleanup();
+ posts.length = 0;
+ await setup();
+ await openMain();
+ expect(posts.at(-1).sidechatActions.map((action: any) => action.id)).toContain('sidechat:side-1');
+ await act(async () => command('open-desktop', 'sidechat.open', { contextId: posts.at(-1).contextId, id: external.id }));
+ await waitFor(() => expect(posts.at(-1)?.messages.some((message: any) => message.text === '电脑端原有回复')).toBe(true));
+ expect(boundary.requests).toContainEqual({ method: 'thread/resume', params: expect.objectContaining({ threadId: external.id }) });
+ boundary.immediateSend = false;
+ const contextId = posts.at(-1).contextId;
+ await act(async () => {
+  command('shared-draft', 'draft.set', { contextId, value: '手机继续提问', revision: 1 });
+  command('shared-send', 'message.send', { contextId });
+ });
+ await waitFor(() => expect(boundary.requests.some(request => request.method === 'turn/start' && request.params.threadId === external.id)).toBe(true));
+ await act(async () => {
+  external.turns.push({ id: 'turn-live', status: 'completed', items: [{ id: 'shared-answer', type: 'agentMessage', text: '用已存历史补齐回复' }] });
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ await waitFor(() => expect(posts.at(-1)?.messages.some((message: any) => message.text === '用已存历史补齐回复')).toBe(true));
+ await act(async () => boundary.release!());
+ expect(posts.at(-1)?.messages.some((message: any) => message.text === '用已存历史补齐回复')).toBe(true);
+ await act(async () => command('archive-persistent', 'sidechat.close', { contextId, id: external.id }));
+ await waitFor(() => expect(posts.at(-1)?.panel?.id).toMatch(/^confirmation:/));
+ expect(boundary.requests.some(request => request.method === 'thread/archive')).toBe(false);
+ await act(async () => command('confirm-archive', 'confirmation.answer', { key: posts.at(-1).panel.id, confirmed: true }));
+ await waitFor(() => expect(boundary.releaseArchive).toBeTypeOf('function'));
+ await act(async () => boundary.options.onNotification('a', { method: 'thread/archived', params: { threadId: external.id } }));
+ expect(posts.at(-1).threadId).toBe(external.id);
+ expect(posts.at(-1).error).toBeFalsy();
+ await act(async () => boundary.releaseArchive!());
+ await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
+ expect(boundary.requests).toContainEqual({ method: 'thread/archive', params: { threadId: external.id } });
+ expect(posts.at(-1).sidechatActions.map((action: any) => action.id)).not.toContain('sidechat:desktop-side');
+ expect(external.turns).toHaveLength(2);
+});
+
+it.each(['旧版 Codex', '旧版主聊天'])('在%s上明确提示，不创建临时或普通分叉', async reason => {
+ boundary.officialSupported = reason !== '旧版 Codex';
+ boundary.threadList = [{ id: 'sent-thread', cwd: '/work', historyMode: 'legacy' }];
+ await setup();
+ await act(async () => command('open-old-parent', 'thread.open', { backendId: 'a', threadId: 'sent-thread' }));
+ await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
+ await act(async () => command('unsupported-create', 'sidechat.create', { contextId: posts.at(-1).contextId }));
+ await waitFor(() => expect(posts.at(-1)?.error).toContain(reason === '旧版 Codex' ? '请更新目标电脑的 Codex' : '需要新版历史格式的主聊天'));
+ expect(boundary.requests.some(request => request.method === 'thread/fork')).toBe(false);
+});
+
+it('已有临时 Sidechat 仍可独立发送、返回与关闭，并拒绝旧上下文命令', async () => {
+ seedLegacySidechat();
  boundary.immediateSend = true;
  const initial = await setup();
  await act(async () => { command('draft-main', 'draft.set', { contextId: initial, value: '主任务', revision: 1 }); command('send-main', 'message.send', { contextId: initial }); });
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
  const mainContext = posts.at(-1).contextId;
- await act(async () => command('side-create', 'sidechat.create', { contextId: mainContext }));
+ await act(async () => command('side-restore', 'sidechat.open', { contextId: mainContext, id: 'side-1' }));
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('side-1'));
  expect(posts.at(-1).messages).toEqual([]);
  expect(posts.at(-1).sidechatParentId).toBe('sent-thread');
@@ -66,7 +177,6 @@ it('Sidechat沿真实App路由创建、隐藏历史、独立发送、返回与�
  const sideContext = posts.at(-1).contextId;
  await act(async () => { command('draft-side', 'draft.set', { contextId: sideContext, value: '只探索', revision: 1 }); command('send-side', 'message.send', { contextId: sideContext }); });
  await waitFor(() => expect(boundary.requests.some(r => r.method === 'turn/start' && r.params.threadId === 'side-1')).toBe(true));
- expect(boundary.requests.find(r => r.method === 'thread/fork')?.params.lastTurnId).toBe('done-main');
  await act(async () => command('return-main', 'sidechat.return', { contextId: sideContext }));
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
  const returned = posts.at(-1).contextId;
@@ -112,23 +222,26 @@ it('Sidechat沿真实App路由创建、隐藏历史、独立发送、返回与�
 });
 
 it('daemon重启导致分支失效时回到主聊天，不能把已失效分支当普通聊天继续使用', async () => {
+ seedLegacySidechat();
  boundary.immediateSend = true; const initial = await setup();
  await act(async () => { command('main-draft', 'draft.set', {contextId:initial,value:'主任务',revision:1}); command('main-send','message.send',{contextId:initial}); });
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
- await act(async () => command('create','sidechat.create',{contextId:posts.at(-1).contextId}));
+ await act(async () => command('restore','sidechat.open',{contextId:posts.at(-1).contextId,id:'side-1'}));
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('side-1'));
+ boundary.legacyAlive = false;
  await act(async () => boundary.options.onReady('a',boundary.client));
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
  expect(posts.at(-1)?.sidechatActive).toBe(false);
- expect(boundary.requests.filter(r=>r.method==='thread/fork')).toHaveLength(1);
+ expect(boundary.requests.filter(r=>r.method==='thread/fork')).toEqual([]);
 });
 
 async function openSidechatForSend() {
+ seedLegacySidechat();
  boundary.immediateSend = true;
  const initial = await setup();
  await act(async () => { command('seed-draft','draft.set',{contextId:initial,value:'只读主聊天',revision:1}); command('seed-send','message.send',{contextId:initial}); });
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('sent-thread'));
- await act(async () => command('create-for-send','sidechat.create',{contextId:posts.at(-1).contextId}));
+ await act(async () => command('restore-for-send','sidechat.open',{contextId:posts.at(-1).contextId,id:'side-1'}));
  await waitFor(() => expect(posts.at(-1)?.threadId).toBe('side-1'));
  return posts.at(-1).contextId as string;
 }
@@ -172,7 +285,7 @@ it('Sidechat历史编辑确认删除后重建分支，保留前文和未发草�
   const editKey = 'side-1:edit:edit-user';
   await act(async () => { command('side-history-change', 'history.change', { contextId, editKey, value: '修改后的历史消息' }); command('side-history-submit', 'history.submit', { contextId, editKey }); });
   await waitFor(() => expect(posts.at(-1)?.panel?.id).toMatch(/^confirm-history:/));
-  expect(boundary.requests.filter(r => r.method === 'thread/fork')).toHaveLength(1);
+  expect(boundary.requests.filter(r => r.method === 'thread/fork')).toEqual([]);
   await act(async () => command('side-history-confirm', 'history.submit', { contextId, editKey, confirmed: true }));
   await waitFor(() => expect(posts.at(-1)?.threadId).toBe('side-2'));
   expect(posts.at(-1).draft).toBe('尚未发送的草稿'); expect(posts.at(-1).sidechatParentId).toBe('sent-thread');
@@ -413,6 +526,7 @@ it('HTTP LAN缺少randomUUID时仍可加入引用、聚焦并创建选文Sidecha
  boundary.immediateSend=true;const initial=await setup();
  await act(async()=>{command('lan-seed','draft.set',{contextId:initial,value:'主任务',revision:1});command('lan-seed-send','message.send',{contextId:initial});});
  await waitFor(()=>expect(posts.at(-1)?.threadId).toBe('sent-thread'));
+ expect(boundary.requests.find(request => request.method === 'thread/start')?.params).toMatchObject({ historyMode: 'paginated' });
  await act(async()=>boundary.options.onNotification('a',{method:'turn/completed',params:{threadId:'sent-thread',turn:{id:'turn-live',status:'completed',items:[{id:'lan-answer',type:'agentMessage',text:'LAN可选文字'}]}}}));
  await waitFor(()=>expect(posts.at(-1)?.messages.some((m:any)=>m.itemId==='lan-answer')).toBe(true));
  const contextId=posts.at(-1).contextId;const source=posts.at(-1).messages.find((m:any)=>m.itemId==='lan-answer').quoteSource;
@@ -492,7 +606,7 @@ it('历史编辑仅修改引用封装的问题，不激活引用内skill/plugin'
  await act(async()=>command('history-quote-edit','message.edit',{contextId:initial,turnId:'turn-live',messageId:'history-source'}));
  await waitFor(()=>expect(posts.at(-1)?.messages.some((m:any)=>m.historyEdit)).toBe(true));
  const editKey='sent-thread:turn-live:history-source';const edited='修改后的问题';
- await act(async()=>{command('history-quote-change','history.change',{contextId:initial,editKey,value:edited});command('history-quote-submit','history.submit',{contextId:initial,editKey});});
+ await act(async()=>{command('history-quote-change','history.change',{contextId:initial,editKey,value:edited});command('history-quote-submit','history.submit',{contextId:initial,editKey,confirmed:true});});
  await waitFor(()=>expect(boundary.requests.filter(r=>r.method==='turn/start'&&r.params.threadId==='sent-thread')).toHaveLength(2));
  const input=boundary.requests.filter(r=>r.method==='turn/start'&&r.params.threadId==='sent-thread')[1].params.input;
  expect(input.find((part:any)=>part.type==='text')?.text).toContain('$private-skill @private-plugin');

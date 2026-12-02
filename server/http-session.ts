@@ -1,4 +1,5 @@
 import { SidechatHistory } from './sidechat-history.js';
+import { supportsOfficialSidechat } from './official-sidechat.js';
 import { sidechatReplayItems, type SidechatReplayOptions } from './sidechat-replay.js';
 import { performance } from 'node:perf_hooks';
 import { ResolvedRemoteTarget, TargetResolver, type RemoteRequestAuthorization } from './targets.js';
@@ -1011,6 +1012,9 @@ class Session {
           if (!hosted) await this.send(message, submittedSocket, call);
           if (this.socket === submittedSocket && this.epoch === submittedEpoch && this.pending.get(message.id!) === submittedApproval) this.pending.delete(message.id!);
           result = { id: message.id, result: null };
+        } else if (message.method === "thread/fork" && message.params?.attachToSource === true &&
+          !supportsOfficialSidechat((this.initialized?.result as { userAgent?: unknown } | undefined)?.userAgent)) {
+          result = { id: message.id, error: { code: -32602, message: "目标 Codex 版本不支持官方 Sidechat，请更新目标电脑的 Codex" } };
         } else {
           if (!this.memoryOnly && message.method === "turn/start" && typeof message.params?.threadId === "string") {
             const historyStarted = call.timing ? performance.now() : undefined;

@@ -1,127 +1,130 @@
 import XCTest
 
-/// 显式指定测试网关设备及可读主聊天；只向临时Sidechat发送测试消息。
+/// 对端预建测试主聊天和 Desktop origin 分支，收到手机新分支的首条回复后将它命名为 Mobile origin 并继续对话。
+/// CODEX_SIDECHAT_MAIN_PINNED=1 直接从置顶打开验收主聊天。
 @MainActor
 final class SidechatUITests: XCTestCase {
-    private func tapVisibleMenuItem(_ title: String, in app: XCUIApplication) {
-        let menu = app.collectionViews.firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 8), app.debugDescription)
-        let action = menu.buttons[title].firstMatch
-        XCTAssertTrue(action.waitForExistence(timeout: 8), app.debugDescription)
-        for _ in 0..<3 {
-            if action.frame.minY >= menu.frame.minY + 4 && action.frame.maxY <= menu.frame.maxY - 4 { break }
-            if action.frame.maxY > menu.frame.maxY - 4 { menu.swipeUp() } else { menu.swipeDown() }
-        }
-        let visible = action.frame.intersection(menu.frame.insetBy(dx: 0, dy: 4))
-        XCTAssertGreaterThan(visible.height, 20, "菜单项必须实际可见，不能点击滚动裁剪区或滚动条")
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: visible.midX, dy: visible.midY)).tap()
-        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: menu)
-        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 8), .completed, app.debugDescription)
-    }
-
-    func testSidechatRoundTripSwitchRestoreAndClose() throws {
+    func testOfficialSidechatRoundTrip() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
-        guard let title = environment["CODEX_SIDECHAT_MAIN_TITLE"] ?? environment["TEST_RUNNER_CODEX_SIDECHAT_MAIN_TITLE"] else { throw XCTSkip("需指定只读验收主聊天标题") }
-        let app = XCUIApplication()
-        app.launchArguments = ["--native-ui-live", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
-        app.launch()
-        func openMain() {
-            let more = app.buttons["sidebar.more"]
-            if !more.isHittable { app.buttons["会话列表"].tap() }
-            XCTAssertTrue(more.waitForExistence(timeout: 20))
-            if !(more.value as? String ?? "").contains("Sidechat") {
-                more.tap()
-                app.buttons["Sidechat 验收"].tap()
-            }
-            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "sidebar.conversation.", title)).firstMatch
-            XCTAssertTrue(row.waitForExistence(timeout: 25), app.debugDescription)
-            if !row.isHittable { app.scrollViews.firstMatch.swipeUp() }
-            row.tap()
-            XCTAssertTrue(app.buttons["conversation.actions"].waitForExistence(timeout: 20))
+        func env(_ key: String) -> String? { environment[key] ?? environment["TEST_RUNNER_" + key] }
+        guard let gateway = env("CODEX_TEST_GATEWAY"), let title = env("CODEX_SIDECHAT_MAIN_TITLE") else {
+            throw XCTSkip("需指定验收网关及测试主聊天")
         }
+
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--native-ui-live", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+
+        func element(_ id: String) -> XCUIElement { app.descendants(matching: .any).matching(identifier: id).firstMatch }
+        func reply(_ marker: String) -> XCUIElement {
+            app.textViews.matching(NSPredicate(format: "identifier == 'assistant.selectable' AND value CONTAINS %@", marker)).firstMatch
+        }
+        let add = app.buttons["devices.addFirst"]
+        if add.waitForExistence(timeout: 5) { add.tap() }
+        let address = element("device.address")
+        if address.exists {
+            let name = element("device.name")
+            name.tap(); name.typeText("Sidechat 验收")
+            address.tap(); address.typeText(gateway)
+            if env("CODEX_SIDECHAT_MODE") == "remote" {
+                app.buttons["device.gatewayMode"].tap()
+                app.buttons["远程模式"].tap()
+            }
+            element("device.testAndSave").tap()
+            XCTAssertTrue(app.navigationBars["设备"].waitForExistence(timeout: 45), app.debugDescription)
+        }
+        if element("settings.close").exists { element("settings.close").tap() }
+        if app.buttons["完成设备设置"].exists { app.buttons["完成设备设置"].tap() }
+
+        func tapCenter(_ item: XCUIElement) {
+            XCTAssertTrue(item.waitForExistence(timeout: 15), app.debugDescription)
+            let frame = item.frame
+            XCTAssertFalse(frame.isEmpty, app.debugDescription)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        }
+
+        func openMain() {
+            if app.buttons["sidechat.return"].isHittable { app.buttons["sidechat.return"].tap() }
+            let searchButton = app.buttons["sidebar.search"]
+            if !searchButton.isHittable { tapCenter(app.buttons["会话列表"]) }
+            if env("CODEX_SIDECHAT_MAIN_PINNED") == "1" {
+                tapCenter(app.buttons["sidebar.refreshTop"])
+            } else {
+                let search = element("sidebar.searchField")
+                if !search.exists { tapCenter(searchButton) }
+                XCTAssertTrue(search.waitForExistence(timeout: 8), app.debugDescription)
+                let marker = "SIDECHAT_PARENT_READY"
+                if search.value as? String != marker {
+                    search.tap(); search.typeText(marker)
+                }
+            }
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sidebar.conversation.' AND label BEGINSWITH %@", title)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 50), app.debugDescription)
+            row.tap()
+            XCTAssertTrue(reply("SIDECHAT_PARENT_READY").waitForExistence(timeout: 30), app.debugDescription)
+        }
+
         func menu(_ title: String) {
             app.buttons["conversation.actions"].tap()
-            tapVisibleMenuItem(title, in: app)
-            if title == "关闭 Sidechat" {
-                let alert = app.alerts["确认操作"]
-                XCTAssertTrue(alert.waitForExistence(timeout: 8))
-                alert.buttons["确认"].tap()
+            let menu = app.collectionViews.firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 8), app.debugDescription)
+            let button = menu.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 10), app.debugDescription)
+            for _ in 0..<4 {
+                if button.frame.maxY <= menu.frame.maxY - 4 { break }
+                menu.swipeUp()
             }
+            let visible = button.frame.intersection(menu.frame.insetBy(dx: 0, dy: 4))
+            XCTAssertGreaterThan(visible.height, 20, app.debugDescription)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: visible.midX, dy: visible.midY)).tap()
         }
-        func capture(_ name: String) {
-            let attachment = XCTAttachment(screenshot: app.screenshot())
-            attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+
+        func send(_ marker: String) {
+            let input = element("message-input")
+            input.tap()
+            input.typeText("Reply exactly \(marker). Do not use tools or change files.")
+            app.buttons["composer.submit"].tap()
+            XCTAssertTrue(reply(marker).waitForExistence(timeout: 75), app.debugDescription)
         }
+
+        func archive() {
+            menu("归档 Sidechat")
+            let alert = app.alerts["确认操作"]
+            XCTAssertTrue(alert.waitForExistence(timeout: 8), app.debugDescription)
+            XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "聊天记录仍保留")).firstMatch.exists)
+            alert.buttons["取消"].tap()
+            XCTAssertTrue(app.buttons["sidechat.return"].isHittable)
+            menu("归档 Sidechat")
+            XCTAssertTrue(alert.waitForExistence(timeout: 8))
+            alert.buttons["确认"].tap()
+            XCTAssertTrue(reply("SIDECHAT_PARENT_READY").waitForExistence(timeout: 25), app.debugDescription)
+        }
+
         openMain()
+        menu("Desktop origin")
+        XCTAssertTrue(reply("SIDECHAT_DESKTOP_BRANCH").waitForExistence(timeout: 35), app.debugDescription)
+        XCTAssertFalse(reply("SIDECHAT_PARENT_READY").exists)
+        send("SIDECHAT_PHONE_FROM_DESKTOP")
+        app.buttons["sidechat.return"].tap()
+        XCTAssertTrue(reply("SIDECHAT_PARENT_READY").waitForExistence(timeout: 25), app.debugDescription)
+
         menu("新建 Sidechat")
         XCTAssertTrue(app.buttons["sidechat.return"].waitForExistence(timeout: 30), app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "sidechat.sharedDirectory").firstMatch.exists)
-        let input = app.descendants(matching: .any).matching(identifier: "message-input").firstMatch
-        input.tap()
-        input.typeText("For UI verification only, reply exactly SIDECHAT_IOS_OK. Do not run tools or change files.")
-        app.buttons["composer.submit"].tap()
-        let answer = app.textViews.matching(NSPredicate(format: "identifier == %@ AND value == %@", "assistant.selectable", "SIDECHAT_IOS_OK")).firstMatch
-        XCTAssertTrue(answer.waitForExistence(timeout: 90), app.debugDescription)
-        XCTAssertEqual(app.otherElements.matching(identifier: "message.user-bubble").count, 1, "真实消息应替换临时用户气泡")
-        capture("Sidechat-真实独立回复与共享目录提示")
-        app.buttons["sidechat.return"].tap()
-        XCTAssertTrue(app.buttons["conversation.actions"].waitForExistence(timeout: 15))
-        menu("新建 Sidechat")
-        XCTAssertTrue(app.buttons["sidechat.return"].waitForExistence(timeout: 30))
-        XCTAssertFalse(answer.exists, "第二分支不应显示第一分支消息")
-        app.buttons["sidechat.return"].tap()
-        menu("Sidechat 1")
-        XCTAssertTrue(answer.waitForExistence(timeout: 10))
+        XCTAssertTrue(element("sidechat.sharedDirectory").exists)
+        XCTAssertFalse(reply("SIDECHAT_DESKTOP_BRANCH").exists)
+        send("SIDECHAT_PHONE_BRANCH")
+        XCTAssertTrue(reply("SIDECHAT_DESKTOP_ON_PHONE").waitForExistence(timeout: 90), app.debugDescription)
+
         app.terminate(); app.launch()
-        openMain(); menu("Sidechat 1")
-        XCTAssertTrue(answer.waitForExistence(timeout: 15), "App重启后应从daemon内存恢复新增消息")
-        capture("Sidechat-App重启恢复")
-        menu("关闭 Sidechat")
-        XCTAssertTrue(app.buttons["会话列表"].waitForExistence(timeout: 15))
-        menu("Sidechat 2"); menu("关闭 Sidechat")
-        capture("Sidechat-关闭两个测试分支后返回主聊天")
+        openMain()
+        menu("Mobile origin")
+        XCTAssertTrue(reply("SIDECHAT_DESKTOP_ON_PHONE").waitForExistence(timeout: 30), app.debugDescription)
+        archive()
+        menu("Desktop origin")
+        XCTAssertTrue(reply("SIDECHAT_PHONE_FROM_DESKTOP").waitForExistence(timeout: 30), app.debugDescription)
+        archive()
     }
-
-    func testSidechatCloseRequiresConfirmation() throws {
-        continueAfterFailure = false
-        let environment = ProcessInfo.processInfo.environment
-        guard let title = environment["CODEX_SIDECHAT_MAIN_TITLE"] ?? environment["TEST_RUNNER_CODEX_SIDECHAT_MAIN_TITLE"] else { throw XCTSkip("需指定只读验收主聊天标题") }
-        let app = XCUIApplication()
-        app.launchArguments = ["--native-ui-live", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
-        app.launch()
-        let scope = app.buttons["sidebar.more"]
-        if !scope.isHittable { app.buttons["会话列表"].tap() }
-        XCTAssertTrue(scope.waitForExistence(timeout: 20))
-        if !(scope.value as? String ?? "").contains("Sidechat") {
-            scope.tap(); app.buttons["Sidechat 验收"].tap()
-        }
-        let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "sidebar.conversation.", title)).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 25))
-        if !row.isHittable { app.scrollViews.firstMatch.swipeUp() }
-        row.tap()
-        func menu(_ title: String) {
-            app.buttons["conversation.actions"].tap()
-            tapVisibleMenuItem(title, in: app)
-        }
-        menu("新建 Sidechat")
-        let back = app.buttons["sidechat.return"]
-        XCTAssertTrue(back.waitForExistence(timeout: 30))
-        menu("关闭 Sidechat")
-        let alert = app.alerts["确认操作"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 8))
-        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "临时聊天和待发消息会被清理")).firstMatch.exists)
-        let prompt = XCTAttachment(screenshot: app.screenshot())
-        prompt.name = "Sidechat-关闭前系统二次确认"; prompt.lifetime = .keepAlways; add(prompt)
-        alert.buttons["取消"].tap()
-        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: alert)
-        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 8), .completed)
-        XCTAssertTrue(back.exists, "取消必须保留Sidechat")
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "sidechat.sharedDirectory").firstMatch.exists)
-        menu("关闭 Sidechat")
-        XCTAssertTrue(alert.waitForExistence(timeout: 8))
-        alert.buttons["确认"].tap()
-        XCTAssertTrue(app.buttons["会话列表"].waitForExistence(timeout: 15), "确认后才清理并返回主聊天")
-    }
-
 }

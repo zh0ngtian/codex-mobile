@@ -10,7 +10,7 @@ const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 /** 真实 Runtime/Relay/RPC/目标 Python；所有目标文件都在随机测试根内。 */
-export async function gatewayRemote(respond?: (message: any) => unknown) {
+export async function gatewayRemote(respond?: (message: any) => unknown, userAgent = 'gateway-test') {
   const f = await fixture();
   const targetHome = join(f.root, 'target'); const gatewayHome = join(f.root, 'gateway');
   await mkdir(targetHome); await mkdir(gatewayHome);
@@ -32,7 +32,7 @@ export async function gatewayRemote(respond?: (message: any) => unknown) {
     const key = (id: string) => JSON.stringify([frame.stream_id, id]);
     if (message.method === 'initialize') {
       if (p.clientInfo?.name) prompts.set(p.clientInfo.name, sendMessage);
-      reply({ codexHome: targetHome, platformFamily: 'unix', platformOs: 'linux', userAgent: 'gateway-test' });
+      reply({ codexHome: targetHome, platformFamily: 'unix', platformOs: 'linux', userAgent });
     }
     else if (message.method === 'command/exec') {
       const child = spawn(p.command[0], p.command.slice(1), { cwd: targetHome, detached: true,

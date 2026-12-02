@@ -95,13 +95,13 @@ final class SidechatEditingUITests: XCTestCase {
         tapVisible("保存并重发")
         if app.buttons["删除后续并重发"].firstMatch.waitForExistence(timeout: 3) { tapVisible("删除后续并重发") }
         XCTAssertTrue(answer("UI_MEMORY_47").waitForExistence(timeout: 90), app.debugDescription)
-        XCTAssertFalse(answer("UI_EDIT_OLD").exists); capture("重建后保留前文并替换原分支")
+        XCTAssertFalse(answer("UI_EDIT_OLD").exists); capture("在原分支回退后保留前文")
         send("逐行输出从1到1200的数字，每个独占一行。")
         send("立即结束数字列表，仅回复 UI_STEER_OK。")
         let steer = app.buttons["改为引导"].firstMatch
         XCTAssertTrue(steer.waitForExistence(timeout: 12), app.debugDescription); steer.tap()
         XCTAssertTrue(answer("UI_STEER_OK").waitForExistence(timeout: 90), app.debugDescription); capture("Sidechat队列转为引导成功")
-        action("关闭 Sidechat")
+        action("归档 Sidechat")
         let alert = app.alerts["确认操作"]; XCTAssertTrue(alert.waitForExistence(timeout: 8)); alert.buttons["确认"].tap()
         XCTAssertTrue(app.buttons["会话列表"].waitForExistence(timeout: 15))
         app.terminate()
