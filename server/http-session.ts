@@ -293,7 +293,7 @@ class Session {
   storageBytes = 0;
   invalidatedSocket?: SessionSocket;
 
-  constructor(readonly id: string, private upstreamUrl: string, private root: string, private changeHistory: HttpSessionRemoteOptions['projections']['changeHistory'], private images: HttpSessionRemoteOptions['projections']['images'], private timestamps: HttpSessionRemoteOptions['projections']['timestamps'], private webCitations: HttpSessionRemoteOptions['projections']['webCitations'], private notifications?: BarkNotifications, private hostedObserver?: (message?: RpcMessage) => void, private hostedReply?: (requestId: string, message: RpcMessage, call: SessionCallOptions) => Promise<RpcMessage | undefined>, private memoryOnly = false, private onAuthModeChanged?: (mode: string | null) => void, private remote?: HttpSessionRemoteOptions, private loadCheck?: () => void, private gatewayRpc?: (message: RpcMessage, call: SessionCallOptions) => Promise<RpcMessage>) {
+  constructor(readonly id: string, private upstreamUrl: string, private root: string, private changeHistory: HttpSessionRemoteOptions['projections']['changeHistory'], private images: HttpSessionRemoteOptions['projections']['images'], private timestamps: HttpSessionRemoteOptions['projections']['timestamps'], private webCitations: HttpSessionRemoteOptions['projections']['webCitations'], private notifications?: BarkNotifications, private hostedObserver?: (message?: RpcMessage) => void, private hostedReply?: (requestId: string, message: RpcMessage, call: SessionCallOptions) => Promise<RpcMessage | undefined>, private memoryOnly = false, private onAuthModeChanged?: (mode: string | null) => void, private remote?: HttpSessionRemoteOptions, private loadCheck?: () => void, private gatewayRpc?: (message: RpcMessage, call: SessionCallOptions) => Promise<RpcMessage>, private sharedEventCall?: () => SessionCallOptions | undefined) {
     this.loadPromise = memoryOnly ? Promise.resolve() : this.load();
   }
 
@@ -503,7 +503,7 @@ class Session {
           if (fence) await withRemoteOperation(() => { assertCall(delivery); fence.assertLive(); }, project);
           else await project();
         };
-        const waiting = [...this.eventCalls].find(event => !event.signal?.aborted && event.deadline > performance.now());
+        const waiting = this.waitingEventCall() ?? this.sharedEventCall?.();
         if (!waiting) { await deliver(call); return; }
         try { await deliver({ ...call, remoteAuthorization: waiting.remoteAuthorization }); }
         catch (error) {
@@ -747,6 +747,11 @@ class Session {
         for (const wake of this.eventReaders) wake();
       });
     }
+  }
+
+  waitingEventCall() {
+    const now = performance.now();
+    return [...this.eventCalls].find(call => !call.signal?.aborted && call.deadline > now);
   }
 
   waitForEvent(call: SessionCallOptions) {
@@ -1279,6 +1284,15 @@ export class HttpSessions {
     return result;
   }
 
+  private waitingPublicEventCall() {
+    // HttpSessions 按远程目标和授权上下文隔离，临时分支只复用本组网页正在等待的授权。
+    for (const [id, session] of this.sessions) {
+      if (id === HOSTED_SESSION_ID || id === SIDECHAT_SESSION_ID) continue;
+      const call = session.waitingEventCall();
+      if (call) return call;
+    }
+  }
+
   private session(id: string | null, authorize?: () => void) {
     if (this.closed) throw new HttpError(503, 'Sessions closed');
     if (!id || !UUID.test(id)) throw new HttpError(400, "sessionId must be a UUID");
@@ -1303,7 +1317,7 @@ export class HttpSessions {
           return { id: message.id, result: await this.options.attachments.upload(attachmentId, this.options.remote.context, call.signal) };
         }
         return message.method === 'mobile/uploadUsage/read' ? this.uploadUsageRpc(message) : this.sidebarRpc(message, call);
-      });
+      }, id === SIDECHAT_SESSION_ID ? () => this.waitingPublicEventCall() : undefined);
     // Loading errors are returned by APIs rather than emitted as unhandled rejections.
     session.loadPromise.catch(() => {});
     this.sessions.set(id, session);
@@ -1618,7 +1632,7 @@ export class HttpSessions {
         events = session.events(after, previousEpoch);
       }
       if (call.timing) session.copyReplyTiming(call.timing);
-      return events;
+      return { ...events, active: events.active || this.sidechats.active };
     });
     authorization?.(); assertCall(call); assertRemoteOperation(); return result;
   }

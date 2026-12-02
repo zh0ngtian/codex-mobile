@@ -7,6 +7,10 @@ export class SidechatHistory {
   private entries = new Map<string, Entry>();
   constructor(private now = Date.now) {}
   get size() { return this.entries.size; }
+  get active() {
+    for (const entry of this.entries.values()) if (entry.busy) return true;
+    return false;
+  }
   has(id: unknown) { return typeof id === 'string' && this.entries.has(id); }
   register(params: Value, result: Value) {
     if (!result.thread?.id || result.thread.ephemeral !== true) throw new Error('Codex 未返回临时 Sidechat');
