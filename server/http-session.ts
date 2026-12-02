@@ -1,5 +1,5 @@
 import { SidechatHistory } from './sidechat-history.js';
-import { supportsOfficialSidechat } from './official-sidechat.js';
+import { attachedThreadParentId, supportsOfficialSidechat } from './official-sidechat.js';
 import { sidechatReplayItems, type SidechatReplayOptions } from './sidechat-replay.js';
 import { performance } from 'node:perf_hooks';
 import { ResolvedRemoteTarget, TargetResolver, type RemoteRequestAuthorization } from './targets.js';
@@ -904,13 +904,20 @@ class Session {
 
   private observeRpcState(request: RpcMessage, response: RpcMessage) {
     if (!this.memoryOnly) this.notifications?.observeRpc(request, response);
-    if (this.remote && !this.memoryOnly && response.error == null && request.method === "thread/start" && request.params?.cwd === null) {
-      const created = response.result as { cwd?: string; thread?: { id: string; cwd?: string; gitInfo?: unknown } } | undefined;
+    const defaultStart = request.method === "thread/start" && request.params?.cwd === null;
+    const attachedFork = request.method === "thread/fork" && request.params?.attachToSource === true &&
+      request.params.cwd === undefined && typeof request.params.threadId === 'string';
+    if (this.remote && !this.memoryOnly && response.error == null && (defaultStart || attachedFork)) {
+      const created = response.result as { cwd?: string; thread?: {
+        id: string; cwd?: string; gitInfo?: unknown; attachedToThreadId?: string; ephemeral?: boolean;
+      } } | undefined;
+      const thread = created?.thread;
       const { codexHome } = (this.initialized?.result ?? {}) as { codexHome?: unknown };
       const cwd = created?.cwd;
       const daemonDefault = typeof codexHome === 'string' && posix.isAbsolute(codexHome) && cwd === posix.join(codexHome, 'app-server-daemon');
-      if ((cwd === '/' || daemonDefault) && created?.thread?.cwd === cwd && created?.thread?.gitInfo === null) {
-        this.changeHistory.observe({ method: "thread/started", params: { thread: created.thread } }, { defaultWorkspace: true });
+      const matchedFork = thread?.ephemeral === false && attachedThreadParentId(thread) === request.params?.threadId;
+      if ((defaultStart || matchedFork) && (cwd === '/' || daemonDefault) && thread?.cwd === cwd && thread?.gitInfo === null) {
+        this.changeHistory.observe({ method: "thread/started", params: { thread } }, { defaultWorkspace: true });
       }
     }
     if (response.error != null || ![

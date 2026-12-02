@@ -844,10 +844,14 @@ class Adapter:
             self.progress('source',releaseId=entry_id,jobId=job['id'],syncJobIds=ids,status=job['status'])
 
     def development_check(self):
-        runs=self.gh_json(f'repos/{self.repo}/actions/workflows/development-checks.yml/runs?head_sha={self.frozen_sha}&per_page=100')['workflow_runs']
-        matches=[r for r in runs if r['head_sha']==self.frozen_sha and r.get('event','push')=='push']
-        if not matches:return {'done':False,'result':{}}
-        run=matches[0]
+        workflow = f'repos/{self.repo}/actions/workflows/development-checks.yml/runs'
+        # 新运行已出现在工作流列表时，GitHub 的 SHA 索引仍可能返回空结果。
+        for query in (f'head_sha={self.frozen_sha}&per_page=100', 'per_page=100'):
+            runs = self.gh_json(f'{workflow}?{query}')['workflow_runs']
+            run = next((r for r in runs if r['head_sha'] == self.frozen_sha and r.get('event', 'push') == 'push'), None)
+            if run is not None: break
+        else:
+            return {'done': False, 'result': {}}
         self.progress('development',runId=run['id'],attempt=run.get('run_attempt',1),status=run['status'])
         if run['status']!='completed':return {'done':False,'result':{'runId':run['id']}}
         if run['conclusion']!='success':raise ValueError('冻结提交必要开发 CI 未通过')

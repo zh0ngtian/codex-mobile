@@ -257,13 +257,26 @@ it('远程工作区冷启动只补缺失的展开项目，手动刷新完成后�
   }
 }, 15000);
 
-it('无项目创建回执确认使用目标 app-server-daemon 默认目录后沿用实时差异统计', async () => {
+it('无项目创建和官方分叉经回执确认使用 daemon 默认目录后沿用实时差异统计', async () => {
   const projectlessId = randomUUID();
   const explicitId = randomUUID();
+  const defaultBranchId = randomUUID();
+  const explicitBranchId = randomUUID();
+  const projectBranchId = randomUUID();
+  const unmatchedBranchId = randomUUID();
   let directory = '';
-  const f = await gatewayRemote(message => message.method === 'thread/start' ? {
-    cwd: directory, thread: { id: message.params.cwd === null ? projectlessId : explicitId, cwd: directory, gitInfo: null },
-  } : undefined);
+  const f = await gatewayRemote(message => {
+    const { method, params } = message;
+    if (method === 'thread/start') return {
+      cwd: directory, thread: { id: params.cwd === null ? projectlessId : explicitId, cwd: directory, gitInfo: null },
+    };
+    if (method === 'thread/fork') {
+      const cwd = params.threadId === explicitId ? join(directory, 'project') : directory;
+      const id = params.threadId === explicitId ? projectBranchId : params.cwd ? explicitBranchId
+        : params.threadId === projectlessId ? defaultBranchId : unmatchedBranchId;
+      return { cwd, thread: { id, attachedToThreadId: id === unmatchedBranchId ? projectlessId : params.threadId, ephemeral: false, cwd, gitInfo: null } };
+    }
+  }, 'Codex Desktop/0.171.0-alpha.13.2 (test)');
   directory = join(f.targetHome, 'app-server-daemon');
   const gateway = await createGateway({ host: '127.0.0.1', port: 0, mode: 'external', upstreamUrl: 'ws://127.0.0.1:1',
     staticDir: null, codexHome: f.gatewayHome, targetResolver: f.resolver });
@@ -278,7 +291,14 @@ it('无项目创建回执确认使用目标 app-server-daemon 默认目录后沿
       const create = await rpc({ id: 2, method: 'thread/start', params: { cwd } });
       expect(await create.json()).toMatchObject({ result: { thread: { id } } });
     }
-    expect(observe.mock.calls.filter(call => call[1]?.defaultWorkspace).map(call => call[0].params?.thread.id)).toEqual([projectlessId]);
+    for (const [threadId, id, cwd] of [
+      [projectlessId, defaultBranchId], [projectlessId, explicitBranchId, directory], [explicitId, projectBranchId],
+      [randomUUID(), unmatchedBranchId],
+    ]) {
+      const fork = await rpc({ id: 3, method: 'thread/fork', params: { threadId, lastTurnId: randomUUID(), attachToSource: true, excludeTurns: true, ...(cwd ? { cwd } : {}) } });
+      expect(await fork.json()).toMatchObject({ result: { thread: { id } } });
+    }
+    expect(observe.mock.calls.filter(call => call[1]?.defaultWorkspace).map(call => call[0].params?.thread.id)).toEqual([projectlessId, defaultBranchId]);
   } finally { observe.mockRestore(); await gateway.close(); }
 });
 

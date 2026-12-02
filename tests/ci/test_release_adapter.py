@@ -390,6 +390,16 @@ os.write(2, b'DITTO_STDERR_PROGRESS\\n')
             with patch.object(a,'gh_json',return_value={'workflow_runs':[{'id':2,'head_sha':'b'*40,'status':'completed','conclusion':'success','run_attempt':1}]}):
                 self.assertTrue(a.development_check()['done'])
 
+    def test_development_ci_is_found_in_the_workflow_list_before_sha_indexing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.load().Adapter(self.context(Path(tmp)))
+            run = {'id': 42, 'head_sha': a.frozen_sha, 'status': 'completed', 'conclusion': 'success', 'event': 'push', 'run_attempt': 2}
+            recent = [dict(run, id=43, head_sha='c' * 40), dict(run, id=41, event='pull_request'), run]
+            with patch.object(a, 'gh_json', side_effect=[{'workflow_runs': []}, {'workflow_runs': recent}]) as gh:
+                self.assertEqual(a.development_check(), {'done': True, 'result': {'runId': 42, 'attempt': 2, 'sourceCommit': a.frozen_sha}})
+                workflow = f'repos/{a.repo}/actions/workflows/development-checks.yml/runs'
+                self.assertEqual([call.args[0] for call in gh.call_args_list], [f'{workflow}?head_sha={a.frozen_sha}&per_page=100', f'{workflow}?per_page=100'])
+
     def test_prepare_freeze_commit_preserves_project_commit_convention(self):
         m=self.load()
         with tempfile.TemporaryDirectory() as tmp:
