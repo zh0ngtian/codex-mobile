@@ -3,7 +3,6 @@ import SwiftUI
 struct NoDevicesView: View {
     @Environment(AppPreferences.self) private var preferences
     let addDevice: () -> Void
-    var openSettings: (() -> Void)? = nil
 
     var body: some View {
         ContentUnavailableView {
@@ -22,14 +21,6 @@ struct NoDevicesView: View {
                 .buttonBorderShape(.capsule)
                 .tint(AgentTheme.ink)
                 .accessibilityIdentifier("devices.addFirst")
-            if let openSettings {
-                Button(preferences.text("设置", "Settings"), action: openSettings)
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .buttonBorderShape(.capsule)
-                    .tint(AgentTheme.ink)
-                    .accessibilityIdentifier("devices.settings")
-            }
         }
     }
 }

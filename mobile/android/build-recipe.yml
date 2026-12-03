@@ -342,7 +342,6 @@ steps:
           """<?xml version="1.0" encoding="utf-8"?>
       <paths xmlns:android="http://schemas.android.com/apk/res/android">
           <cache-path name="updates" path="updates/" />
-          <files-path name="diagnostic-logs" path="diagnostic-logs/" />
       </paths>
       """
       )
@@ -365,7 +364,6 @@ steps:
               "        webView.settings.setSupportZoom(false)",
               "        webView.settings.builtInZoomControls = false",
               "        webView.settings.displayZoomControls = false",
-              "        DiagnosticLog.attach(this, webView)",
           )),
           1,
       )
@@ -843,7 +841,6 @@ steps:
           "app/src/main/java/com/app/pakeplus/InAppBrowserActivity.kt"
       )
       browser_target.write_text(browser_template.read_text())
-      copyfile("../mobile/android/DiagnosticLog.kt", browser_target.with_name("DiagnosticLog.kt"))
       browser_drawables = Path("../mobile/android/res/drawable")
       drawable_target = Path("app/src/main/res/drawable")
       required_drawables = {
