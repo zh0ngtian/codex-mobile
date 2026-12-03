@@ -407,6 +407,7 @@ steps:
           "        context.coordinator.javaScriptTextInput.configure(webView)\n"
           "        CodexMobileAttachmentPickerBridge.configure(webView)\n"
           "        CodexMobileAppUpdateBridge.configure(webView)\n"
+          "        DiagnosticLogBridge.configure(webView)\n"
           "        if #available(iOS 16.0, *) { CodexMobileActionMenuBridge.configure(webView) }",
           1,
       )

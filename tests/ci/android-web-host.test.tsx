@@ -58,7 +58,8 @@ it('容器配置可重复执行，保留 WebView 与系统桥且没有 Compose �
     const gradle = readFileSync(join(directory, 'app/build.gradle.kts'), 'utf8');
     expect(gradle).toContain('compileSdk = 36');
     expect(gradle.match(/activity-ktx/g)).toHaveLength(1);
-    expect(gradle).not.toMatch(/compose|markwon|coil|zxing|webkit/);
+    expect(gradle.match(/androidx\.webkit:webkit/g)).toHaveLength(1);
+    expect(gradle).not.toMatch(/compose|markwon|coil|zxing/);
     expect(readFileSync(activityPath, 'utf8')).toBe(activity);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

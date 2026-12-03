@@ -26,9 +26,12 @@ def prepare(project: Path) -> None:
     gradle_path = project / "app/build.gradle.kts"
     gradle = replace_once(gradle_path.read_text(), r"compileSdk = \d+", "compileSdk = 36", "compileSdk")
     # MainActivity 和独立网页浏览器均使用 enableEdgeToEdge，直接依赖 activity-ktx。
-    dependency = '    implementation("androidx.activity:activity-ktx:1.10.1")'
-    if dependency not in gradle:
-        gradle = replace_once(gradle, r"(?m)^dependencies \{$", "dependencies {\n" + dependency, "依赖块")
+    for dependency in (
+        '    implementation("androidx.activity:activity-ktx:1.10.1")',
+        '    implementation("androidx.webkit:webkit:1.13.0")',
+    ):
+        if dependency not in gradle:
+            gradle = replace_once(gradle, r"(?m)^dependencies \{$", "dependencies {\n" + dependency, "依赖块")
 
     catalog_path.write_text(catalog)
     wrapper_path.write_text(wrapper)

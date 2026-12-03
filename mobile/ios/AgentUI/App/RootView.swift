@@ -142,7 +142,9 @@ struct RootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if session.devices.isEmpty {
             VStack(spacing: 16) {
-                NoDevicesView { addDeviceRequested = true }
+                NoDevicesView(addDevice: { addDeviceRequested = true }, openSettings: {
+                    session.settingsPresented = true
+                })
                 if session.draftReadError || session.persistenceError != nil {
                     VStack(spacing: 10) {
                         Label(preferences.runtimeText(session.persistenceError ?? "本地记录读取失败，请在草稿箱重试。"), systemImage: "exclamationmark.triangle")
