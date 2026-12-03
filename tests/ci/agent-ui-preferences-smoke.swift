@@ -28,7 +28,10 @@ enum AgentAccent: String {
         preferences.receive(snapshot)
         precondition(preferences.language == "English", "真实语言必须覆盖原型本地偏好")
         precondition(preferences.transport == "Stream", "真实传输配置必须同步")
-        precondition(preferences.notificationMethod == "Bark")
+        precondition(preferences.notificationMethod == "bark")
+        snapshot.preferences?.notificationMode = "off"
+        preferences.receive(snapshot)
+        precondition(preferences.notificationMethod == "off", "原生偏好必须保留已保存的关闭状态")
         precondition(store.commands.isEmpty, "收到快照不能反向写回业务层")
         preferences.language = "简体中文"
         precondition(store.commands.last?.0 == "settings.language")
