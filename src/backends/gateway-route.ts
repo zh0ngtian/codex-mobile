@@ -24,7 +24,7 @@ export function targetBackendId(gateway: BackendConfig, target: GatewayTarget): 
 export function gatewayBackends(backends: BackendConfig[]): BackendConfig[] {
   return backends.flatMap(gateway => gateway.gatewayMode !== 'remote' || !gateway.remoteTargets?.length ? [gateway] : gateway.remoteTargets.map(target => ({
     ...gateway, id: targetBackendId(gateway, target), gatewayId: target.isGatewayHost ? undefined : gateway.id, remoteTarget: target.reference,
-    name: target.isGatewayHost ? gateway.name : `${gateway.name} · ${target.name}`,
+    name: `${gateway.name} · ${target.name}`,
   })));
 }
 

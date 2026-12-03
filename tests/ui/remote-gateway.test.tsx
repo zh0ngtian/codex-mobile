@@ -20,9 +20,13 @@ const remote: BackendConfig = { ...local, gatewayMode: 'remote', remoteTarget: t
 const transports: HttpRpcTransport[] = [];
 afterEach(() => { transports.splice(0).forEach(value => value.close()); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 it('多网关保留，网关本机共享业务 ID，所有 Remote URL 均携完整引用且隔离传输', () => {
-  const child = { ...target, isGatewayHost: false, reference: { ...target.reference, target: { environmentId: 'other', installationId: 'other-install' } } };
-  const machines = gatewayBackends([{ ...remote, remoteTargets: [target, child] }, { ...local, id: 'second', baseUrl: 'https://other.test' }]);
+  const child = { ...target, name: '办公', isGatewayHost: false, reference: { ...target.reference, target: { environmentId: 'other', installationId: 'other-install' } } };
+  const machines = gatewayBackends([
+    { ...remote, name: 'Mac PC', remoteTargets: [{ ...target, name: '个人' }, child] },
+    { ...local, id: 'second', baseUrl: 'https://other.test' },
+  ]);
   expect(machines).toHaveLength(3); expect(machines[0].id).toBe(local.id); expect(machines[1].id).not.toBe(machines[0].id);
+  expect(machines.map(machine => machine.name)).toEqual(['Mac PC · 个人', 'Mac PC · 办公', local.name]);
   expect(transportNamespace(machines[0])).not.toBe(transportNamespace(local));
   for (const path of ['/api/rpc', '/api/events', '/api/operations', '/api/follow-ups', '/api/images/preview', '/api/notifications/settings', '/ws']) {
     const url = gatewayUrl(machines[0], path); expect(url.searchParams.get('mode')).toBe('remote'); expect(JSON.parse(url.searchParams.get('target')!)).toEqual(target.reference);
