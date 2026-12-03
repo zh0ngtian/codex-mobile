@@ -35,6 +35,7 @@ import { GatewayQrScannerSheet } from "./GatewayQrScannerSheet";
 import type { TransportMode } from "../../backends/transport-preference";
 import { PushSettingsForm, usePushSettingsState } from "../../notifications/PushSettings";
 import type { NotificationPreference } from "../../notifications/preferences";
+import { DiagnosticLogSettings } from "../settings/DiagnosticLogSettings";
 import { FontSizeSettingsForm, useFontSizeSettings } from "../settings/FontSizeSettings";
 
 interface BackendDraft {
@@ -567,6 +568,7 @@ export function BackendManagerSheet({
       >
         {draft && deviceContent}
         {nativeToggle}{transportForm}{pushForm}<FontSizeSettingsForm state={font} />
+        <DiagnosticLogSettings />
         {!draft && <>{deviceContent}{languageForm}{updateSection}</>}
       </ActionSheet>
       <GatewayQrScannerSheet

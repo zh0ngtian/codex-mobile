@@ -13,6 +13,15 @@ export type LanguagePreference = "system" | Locale;
 const LANGUAGE_STORAGE_KEY = "codex-mobile:language";
 
 const english: Record<string, string> = {
+  "诊断日志": "Diagnostic Logs",
+  "记录诊断日志": "Record diagnostic logs",
+  "仅在本机记录关键诊断事件，每天一个文件。": "Stores key diagnostic events on this device, one file per day.",
+  "日志日期": "Log date",
+  "导出日志": "Export log",
+  "暂无诊断日志": "No diagnostic logs yet",
+  "无法读取诊断日志": "Unable to read diagnostic logs",
+  "无法更新诊断日志设置": "Unable to update diagnostic log settings",
+  "无法导出诊断日志": "Unable to export the diagnostic log",
   '快照更新于 {time} · {state}': 'Snapshot updated at {time} · {state}',
   '更新失败，保留已有内容': 'Update failed; showing saved content',
   '正在后台更新': 'Updating in background',

@@ -14,6 +14,8 @@ struct SettingsScreen: View {
                     NavigationLink(value: SettingsRoute.devices) { SettingsRow(title: preferences.text("设备", "Devices"), symbol: "desktopcomputer", value: "\(session.devices.count)") }
                     NavigationLink(value: SettingsRoute.transport) { SettingsRow(title: preferences.text("传输方式", "Transport"), symbol: "arrow.left.arrow.right", value: preferences.transport) }
                     NavigationLink(value: SettingsRoute.notifications) { SettingsRow(title: preferences.text("通知", "Notifications"), symbol: "bell", value: notificationSummary) }
+                    NavigationLink(value: SettingsRoute.diagnosticLog) { SettingsRow(title: preferences.text("诊断日志", "Diagnostic Logs"), symbol: "doc.text") }
+                        .accessibilityIdentifier("settings.diagnostic-log")
                 }
                 AppearanceSection()
                 Section {
@@ -44,6 +46,7 @@ struct SettingsScreen: View {
                 case .devices: DeviceManagerScreen()
                 case .transport: TransportSettingsScreen()
                 case .notifications: NotificationSettingsScreen()
+                case .diagnosticLog: DiagnosticLogSettingsScreen()
                 }
             }
         }

@@ -1,3 +1,4 @@
+import { recordMobileLog } from "../diagnostics/mobile-log";
 import { gatewayOutbox } from './outbox';
 import { gatewayUrl, transportNamespace, type GatewayRoute } from './gateway-route';
 import { isClientForeground } from "../native-ui/foreground";
@@ -397,7 +398,10 @@ export class HttpRpcTransport extends EventTarget {
             requestId: operation.requestId, request: operation.message, response: result.message,
             ...(!operation.message.method && operation.epoch !== this.epoch ? { staleApproval: true } : {}),
           } });
-        } catch { /* 未确认项保留，下一轮继续查询原 UUID。 */ }
+        } catch {
+          if (this.readyState === 1) recordMobileLog("gateway_operations_poll_failed");
+          // 未确认项保留，下一轮继续查询原 UUID。
+        }
       }
     } finally {
       this.reconciling = false;
@@ -440,7 +444,12 @@ export class HttpRpcTransport extends EventTarget {
         ...(this.epoch && !this.hasMore && this.shouldWaitForEvents() ? { wait: "1" } : {}),
       }, remote ? 65_000 : undefined, controller) as PollResponse | null;
       if (this.readyState !== 1 || controller.signal.aborted || !isClientForeground()) return;
-      if (!payload) { this.failures++; this.sync(true, true); return; }
+      if (!payload) {
+        recordMobileLog("gateway_events_poll_deferred");
+        this.failures++;
+        this.sync(true, true);
+        return;
+      }
       const restoredSession = Boolean(this.epoch && this.epoch !== payload.epoch);
       if (restoredSession && !remote) { this.close(4001, "gateway session changed"); return; }
       if (restoredSession) {
@@ -479,8 +488,9 @@ export class HttpRpcTransport extends EventTarget {
       this.sync(false);
     } catch (reason) {
       if (this.readyState !== 1 || controller.signal.reason === eventPollPaused) return;
+      recordMobileLog("gateway_events_poll_failed");
       this.failures++;
-      const status = (reason as { status?: number }).status;
+      const status = (reason as { status?: number } | null | undefined)?.status;
       this.sync(true, this.config.gatewayMode === "remote" && status !== undefined && status !== 401);
       // Remote 暂时不可读不撤销手机至网关的提交能力；写入仍按原上下文由网关核验。
       if (status === 401 || (status === 503 && this.config.gatewayMode !== 'remote')) this.close(4001, "upstream unavailable");

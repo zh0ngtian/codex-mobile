@@ -2553,6 +2553,56 @@ final class AgentAppUITests: XCTestCase {
         XCTAssertTrue(app.buttons["用时1小时2分钟3秒"].exists)
     }
 
+    func testDiagnosticLogPersistsPreferenceAndExportsAfterDisabling() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--native-ui-live", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+        func openLogs() -> XCUIElement {
+            let cancelConnection = app.buttons["取消并返回设备列表"]
+            XCTAssertTrue(cancelConnection.waitForExistence(timeout: 12))
+            cancelConnection.tap()
+            app.buttons["完成设备设置"].tap()
+            let settings = app.buttons["devices.settings"]
+            XCTAssertTrue(settings.waitForExistence(timeout: 12))
+            settings.tap()
+            let entry = app.buttons["settings.diagnostic-log"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            entry.tap()
+            let toggle = app.switches["diagnostic-log.enabled"]
+            XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+            return toggle
+        }
+        func toggleRecording(_ toggle: XCUIElement) {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        }
+
+        let initialToggle = openLogs()
+        XCTAssertEqual(initialToggle.value as? String, "0")
+        toggleRecording(initialToggle)
+        XCTAssertEqual(initialToggle.value as? String, "1")
+        let export = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "diagnostic-log.export.")).firstMatch
+        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        app.terminate()
+
+        app.launch()
+        let restoredToggle = openLogs()
+        XCTAssertEqual(restoredToggle.value as? String, "1")
+        toggleRecording(restoredToggle)
+        XCTAssertEqual(restoredToggle.value as? String, "0")
+        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        let fileNameStem = "CodexMobile-\(export.label)"
+        export.tap()
+        let share = app.collectionViews["activityCollectionView"]
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
+        let fileName = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label IN %@",
+            "LP.CaptionBar.", [fileNameStem, "\(fileNameStem).txt"]
+        )).firstMatch
+        XCTAssertTrue(fileName.waitForExistence(timeout: 5))
+    }
+
     func testUsesSystemNavigationAndSettingsForm() {
         let app = launchConversationFixture()
         XCTAssertTrue(app.navigationBars["对话界面回归"].waitForExistence(timeout: 5), "页头应由真实系统导航栏提供")

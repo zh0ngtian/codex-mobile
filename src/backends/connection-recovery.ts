@@ -1,3 +1,4 @@
+import { recordMobileLog } from "../diagnostics/mobile-log";
 import { RemoteGatewayError } from "./http-transport";
 import { isClientForeground } from "../native-ui/foreground";
 import {
@@ -42,7 +43,9 @@ export function bindForegroundRefresh({
     );
     if (result && typeof result.then === "function") {
       void result
-        .catch(() => undefined)
+        .catch(() => {
+          if (!disposed) recordMobileLog("gateway_background_refresh_failed");
+        })
         .finally(() => {
           refreshInFlight = false;
         });

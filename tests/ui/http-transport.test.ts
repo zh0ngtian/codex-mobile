@@ -3,6 +3,7 @@ import { HttpRpcTransport } from "../../src/backends/http-transport";
 import { fetchBackendProjectState } from "../../src/backends/probe";
 import { gatewayOutbox } from "../../src/backends/outbox";
 import { AppServerClient } from "../../src/app-server/client";
+import * as mobileLog from "../../src/diagnostics/mobile-log";
 
 const transports: HttpRpcTransport[] = [];
 afterEach(() => {
@@ -598,33 +599,41 @@ describe("HTTP 文字传输", () => {
 
   it("未确认写入通过在线恢复自动查询原 ID 并通知，绝不重发 POST", async () => {
     vi.useFakeTimers();
+    const record = vi.spyOn(mobileLog, "recordMobileLog");
     const bodies: any[] = [];
     const queries: string[] = [];
-    let recovered = false;
+    let phase: "uncertain" | "unavailable" | "recovered" = "uncertain";
     const transport = setup((async (url, init) => {
       if (String(url).includes("/api/events")) return events();
       if (String(url).includes("/api/operations")) {
         queries.push(new URL(String(url)).searchParams.get("requestId")!);
-        return new Response(JSON.stringify(recovered ? { status: "completed", message: { error: { code: -1, message: "denied" } } } : { status: "uncertain" }));
+        if (phase === "unavailable") return new Response(null, { status: 502 });
+        return new Response(JSON.stringify(phase === "recovered" ? { status: "completed", message: { error: { code: -1, message: "denied" } } } : { status: "uncertain" }));
       }
       const body = JSON.parse(String(init?.body));
       if (body.message.method === "turn/start") { bodies.push(body); throw new TypeError("ACK lost"); }
       return new Response("{}");
-    }) as typeof fetch);
+    }) as typeof fetch, "diagnostic-ops-reconcile");
     const messages: any[] = [];
     transport.addEventListener("message", (event) => messages.push(JSON.parse((event as MessageEvent).data)));
     await vi.advanceTimersByTimeAsync(0);
     const client = new AppServerClient(transport);
     await client.initialize();
+    await vi.advanceTimersByTimeAsync(0);
     const error: any = await client.request("turn/start", { threadId: "auto-reconcile" }).catch((reason) => reason);
     expect(error.requestId).toBe(bodies[0].requestId);
-    recovered = true;
+    expect(record).not.toHaveBeenCalled();
+    phase = "unavailable";
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(record.mock.calls).toEqual([["gateway_operations_poll_failed"]]);
+    phase = "recovered";
     window.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(0);
     expect(bodies).toHaveLength(1);
     expect(queries.every((id) => id === bodies[0].requestId)).toBe(true);
     expect(messages.find((message) => message.method === "mobile/operation/confirmed")?.params).toMatchObject({ requestId: bodies[0].requestId, response: { error: { message: "denied" } } });
-    expect(JSON.parse(localStorage.getItem("codex-mobile:http-writes:test:12345678-1234-4234-8234-123456789abc") ?? "[]")).toEqual([]);
+    expect(JSON.parse(localStorage.getItem("codex-mobile:http-writes:diagnostic-ops-reconcile:12345678-1234-4234-8234-123456789abc") ?? "[]")).toEqual([]);
+    expect(record.mock.calls).toEqual([["gateway_operations_poll_failed"]]);
   });
   it("图片读取失败不会占用待确认写入配额", async () => {
     const writesKey = "codex-mobile:http-writes:image-reads:12345678-1234-4234-8234-123456789abd";
@@ -701,6 +710,7 @@ describe("HTTP 文字传输", () => {
 
   it("远程网关支持等待事件时，收到游标后持续接收并在后台取消等待", async () => {
     vi.useFakeTimers();
+    const record = vi.spyOn(mobileLog, "recordMobileLog");
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const polls: { url: URL; signal?: AbortSignal | null }[] = [];
     const transport = setup((async (input, init) => {
@@ -729,6 +739,7 @@ describe("HTTP 文字传输", () => {
     document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(10);
     expect(polls).toHaveLength(3);
+    expect(record).not.toHaveBeenCalled();
   });
 
   it.each(['turn/start', 'turn/steer'])('Remote 临时 Sidechat 的 %s 在回执前立即启动事件长轮询', async method => {
@@ -759,12 +770,14 @@ describe("HTTP 文字传输", () => {
     expect(polls[1].searchParams.get('wait')).toBe('1');
   });
 
-  it("拉取失败保留连接与最近状态，退避后恢复", async () => {
+  it("连续拉取失败逐次记录，保留连接与最近状态并在退避后恢复", async () => {
     vi.useFakeTimers();
+    const record = vi.spyOn(mobileLog, "recordMobileLog");
     let pulls = 0;
     const transport = setup((async (url) => {
       if (!String(url).includes("/api/events")) return new Response("{}");
-      if (++pulls === 2) throw new TypeError("offline");
+      if (++pulls === 2) return new Response(null, { status: 502 });
+      if (pulls === 3) throw new TypeError("offline");
       return events();
     }) as typeof fetch);
     const states: any[] = [];
@@ -775,11 +788,16 @@ describe("HTTP 文字传输", () => {
     expect(transport.readyState).toBe(1);
     expect(states.at(-1)).toMatchObject({ stale: true });
     await vi.advanceTimersByTimeAsync(6_000);
+    expect(states.at(-1)).toMatchObject({ stale: true });
+    expect(record.mock.calls).toEqual([["gateway_events_poll_failed"], ["gateway_events_poll_failed"]]);
+    await vi.advanceTimersByTimeAsync(12_000);
     expect(states.at(-1)).toMatchObject({ stale: false });
+    expect(record).toHaveBeenCalledTimes(2);
   });
 
   it("Remote 上游暂缓和恢复保留网关连接，清理旧审批并重新同步", async () => {
     vi.useFakeTimers();
+    const record = vi.spyOn(mobileLog, "recordMobileLog");
     const approval = { id: 7, method: "item/commandExecution/requestApproval", params: { threadId: "thread" } };
     const messages: any[] = [];
     const approvals: Array<{ epoch: string }> = [];
@@ -808,6 +826,7 @@ describe("HTTP 文字传输", () => {
     expect(messages.filter(message => message.id === 7)).toHaveLength(2);
     expect(messages).toContainEqual({ method: "mobile/requests", params: { requests: [] } });
     expect(messages.at(-1)).toMatchObject({ method: "mobile/sync", params: { stale: false } });
+    expect(record.mock.calls).toEqual([["gateway_events_poll_deferred"]]);
     await transport.send(JSON.stringify({ id: 7, result: { decision: "accept" } }));
     expect(approvals).toMatchObject([{ epoch: "recovered" }]);
   });

@@ -1,3 +1,4 @@
+import { recordMobileLog } from "./diagnostics/mobile-log";
 import { gatewayBackends, transportNamespace, refreshGatewayTargets } from './backends/gateway-route';
 import { projectCwdOf, withProjectWorktree } from "./features/threads/project-worktrees";
 import { useThreadRename } from "./ui/thread-rename";
@@ -1562,9 +1563,9 @@ function BackendWorkspace({
       connectionManagerRef.current?.reconnect(backend.id);
       return;
     }
-    void loadThreads(clientRef.current, { silent: true }).catch(
-      () => undefined,
-    );
+    void loadThreads(clientRef.current, { silent: true }).catch(() => {
+      recordMobileLog("gateway_sidebar_refresh_failed");
+    });
   }, [silentRefreshVersion]);
 
   useEffect(() => {
@@ -2496,6 +2497,7 @@ function BackendWorkspace({
         client === clientRef.current &&
         (activeRef.current?.cwd ?? null) === cwd
       ) {
+        if (forceReload && !client.signal.aborted) recordMobileLog("gateway_background_refresh_failed");
         setSkillCatalog({ cwd, skills: cached ?? [], loading: false });
       }
     }
@@ -2534,6 +2536,7 @@ function BackendWorkspace({
         client === clientRef.current &&
         (activeRef.current?.cwd ?? null) === cwd
       ) {
+        if (forceReload && !client.signal.aborted) recordMobileLog("gateway_background_refresh_failed");
         setPluginCatalog({ cwd, plugins: cached ?? [], loading: false });
       }
     }
@@ -2608,8 +2611,13 @@ function BackendWorkspace({
     const refresh = async () => {
       if (stopped || inFlight || !isClientForeground()) return;
       inFlight = true;
-      try { await refreshHostedQueue(controller.signal); } catch { /* 入队和管理操作会显式报告连接/升级错误。 */ }
-      finally { inFlight = false; }
+      try {
+        await refreshHostedQueue(controller.signal);
+      } catch {
+        if (!stopped) recordMobileLog("gateway_queue_poll_failed");
+      } finally {
+        inFlight = false;
+      }
     };
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
@@ -5714,7 +5722,9 @@ function ConfiguredApp({
             const next = { ...current, backends: current.backends.map(item => item.id === original.id ? { ...item, remoteTargets: targets } : item) };
             saveBackendRegistry(window.localStorage, next); return next;
           });
-        } catch { /* 授权或目录不可读时保留原目标，不改为另一台机器。 */ }
+        } catch {
+          if (!cancelled) recordMobileLog("gateway_targets_refresh_failed");
+        }
       }
     };
     void refresh(); const timer = setInterval(() => { void refresh(); }, REMOTE_BACKGROUND_REFRESH_MS);

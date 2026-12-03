@@ -1,3 +1,4 @@
+import { recordMobileLog } from "../diagnostics/mobile-log";
 import { gatewayUrl } from './gateway-route';
 import {
   AppServerClient,
@@ -36,6 +37,7 @@ interface ConnectionEntry {
   socket: WebSocketLike;
   client: BackendClient | null;
   retryAttempt: number;
+  initialized?: boolean;
 }
 
 interface BackendConnectionManagerOptions {
@@ -192,6 +194,7 @@ export class BackendConnectionManager {
         config,
       );
     } catch (reason) {
+      recordMobileLog("gateway_connection_failed");
       this.options.onConnection?.(
         config.id,
         "offline",
@@ -217,12 +220,14 @@ export class BackendConnectionManager {
       const current = this.current(config.id, generation);
       if (!current) return;
       this.entries.delete(config.id);
+      recordMobileLog(current.initialized ? "gateway_disconnected" : "gateway_connection_failed");
       this.options.onConnection?.(config.id, "offline");
       this.scheduleRetry(config, current.retryAttempt + 1);
     });
     socket.addEventListener("error", () => {
       const current = this.current(config.id, generation);
       if (!current) return;
+      recordMobileLog("gateway_connection_failed");
       this.options.onConnection?.(
         config.id,
         "offline",
@@ -264,18 +269,22 @@ export class BackendConnectionManager {
       const current = this.current(backendId, generation);
       if (current?.client !== client) return;
       current.retryAttempt = 0;
+      current.initialized = true;
+      recordMobileLog("gateway_connected");
       this.options.onConnection?.(backendId, "online");
       this.options.onReady?.(backendId, client);
     } catch (reason) {
       const current = this.current(backendId, generation);
       if (!current) return;
       if (reason instanceof RemoteGatewayError) {
+        recordMobileLog(reason.reason === "authorization-required" ? "remote_authorization_required" : "remote_upstream_unavailable");
         if (reason.reason === "authorization-required") this.options.onConnection?.(backendId, "connecting", reason.message);
         this.entries.delete(backendId);
         current.socket.close();
         this.scheduleRetry(current.config, current.retryAttempt + 1);
         return;
       }
+      recordMobileLog("gateway_initialize_failed");
       this.options.onConnection?.(
         backendId,
         "offline",
