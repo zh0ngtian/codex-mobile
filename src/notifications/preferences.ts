@@ -1,11 +1,11 @@
 import { gatewayUrl, gatewayBackends, transportNamespace } from '../backends/gateway-route';
 import { isClientForeground } from "../native-ui/foreground";
 import { useEffect, useState } from "react";
-import { parseBarkPushUrl, type NotificationPreference } from "../../server/notification-settings";
+import { parseBarkPushUrl } from "../../server/notification-settings";
 import { transportUuid } from "../backends/http-transport";
 import type { BackendConfig } from "../backends/types";
 
-export type { NotificationPreference };
+export type NotificationPreference = { mode: "system" | "bark" | "off"; barkUrl: string };
 type PreferenceStorage = Pick<Storage, "getItem" | "setItem">;
 const PREFERENCE_KEY = "codex-mobile:notification-preference";
 const CLIENT_KEY = "codex-mobile:notification-client";
@@ -16,7 +16,7 @@ export function readNotificationPreference(storage: Pick<Storage, "getItem">): N
   try {
     const saved = JSON.parse(storage.getItem(PREFERENCE_KEY) ?? "null");
     if (saved?.mode === "bark") return { mode: "bark", barkUrl: parseBarkPushUrl(saved.barkUrl) };
-    if (saved?.mode === "system") return { mode: "system", barkUrl: typeof saved.barkUrl === "string" ? saved.barkUrl : "" };
+    if (saved?.mode === "system" || saved?.mode === "off") return { mode: saved.mode, barkUrl: typeof saved.barkUrl === "string" ? saved.barkUrl : "" };
   } catch { /* 损坏或不可访问的设置回退到系统通知。 */ }
   return { ...systemPreference };
 }
@@ -61,7 +61,7 @@ export function syncNotificationSettings(
     const retained: Target[] = [];
     const failed: string[] = [];
     await Promise.all([...targets.values()].map(async (target) => {
-      const mode = enabled.has(targetKey(target)) ? preference.mode : "system";
+      const mode = preference.mode === "bark" && enabled.has(targetKey(target)) ? "bark" : "system";
       try {
         const url = gatewayUrl(target, "/api/notifications/settings");
         if (target.token) url.searchParams.set("token", target.token);

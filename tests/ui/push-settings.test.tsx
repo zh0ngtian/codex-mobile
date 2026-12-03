@@ -3,7 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppBootstrap } from "../../src/App";
-import { notifyRunCompleted } from "../../src/notifications/run-completion";
+import { notifyRunCompleted, requestRunCompletionNotificationPermission } from "../../src/notifications/run-completion";
 import { readNotificationPreference, syncNotificationSettings, writeNotificationPreference, useNotificationSync } from "../../src/notifications/preferences";
 
 describe("推送方式设置", () => {
@@ -43,6 +43,53 @@ describe("推送方式设置", () => {
     fireEvent.click(screen.getByRole("radio", { name: "系统推送" }));
     fireEvent.click(screen.getByRole("button", { name: "保存推送设置" }));
     await waitFor(() => expect(readNotificationPreference(window.localStorage).mode).toBe("system"));
+  });
+
+  it("保存关闭后停止本地推送和授权请求，重新打开仍然关闭", () => {
+    const view = render(<AppBootstrap initialRegistry={empty} />);
+    const show = vi.fn();
+    const request = vi.fn();
+    const scope = { JsBridge: { showCompletionNotification: show, requestCompletionNotificationPermission: request } };
+    const notification = { title: "完成", body: "会话", backendId: "mini", threadId: "thread" };
+
+    fireEvent.click(screen.getByRole("radio", { name: "关闭推送" }));
+    expect(readNotificationPreference(window.localStorage).mode).toBe("system");
+    notifyRunCompleted(notification, scope);
+    expect(show).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "保存推送设置" }));
+    expect(readNotificationPreference(window.localStorage).mode).toBe("off");
+    notifyRunCompleted(notification, scope);
+    requestRunCompletionNotificationPermission(scope);
+    expect(show).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    view.unmount();
+    render(<AppBootstrap initialRegistry={empty} />);
+    expect(screen.getByRole("radio", { name: "关闭推送" })).toBeChecked();
+    expect(screen.queryByLabelText("Bark 推送链接")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "系统推送" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存推送设置" }));
+    notifyRunCompleted(notification, scope);
+    expect(show).toHaveBeenCalledTimes(2);
+  });
+
+  it("关闭 Bark 时沿用网关注销接口，离线设备恢复后继续注销", async () => {
+    const device = { id: "mini", name: "Mac mini", baseUrl: "http://host.local:18766", token: "", enabled: true, order: 0 };
+    const bark = { mode: "bark" as const, barkUrl: "https://api.day.app/DeviceKey123" };
+    const off = { ...bark, mode: "off" as const };
+    const response = () => new Response(JSON.stringify({ saved: true }), { status: 200 });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => response())
+      .mockImplementationOnce(async () => new Response("Offline", { status: 503 }))
+      .mockImplementation(async () => response());
+
+    await syncNotificationSettings([device], bark, window.localStorage, fetcher);
+    expect(await syncNotificationSettings([device], off, window.localStorage, fetcher)).toEqual([device.name]);
+    expect(await syncNotificationSettings([device], off, window.localStorage, fetcher)).toEqual([]);
+    await syncNotificationSettings([device], off, window.localStorage, fetcher);
+    const payloads = fetcher.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    const unregister = { clientId: payloads[0].clientId, backendId: device.id, mode: "system", barkUrl: "" };
+    expect(payloads.slice(1)).toEqual([unregister, unregister]);
   });
 
   it("Bark 生效时不再发送本地系统完成通知", () => {

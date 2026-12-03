@@ -87,6 +87,13 @@ it('通知单选、Bark安全字段和保存继续使用真实回调并保留校
  expect(saves).toEqual([{ mode: 'bark', barkUrl: 'https://api.day.app/VALID_DEVICE_KEY' }]);
  expect(runtime.snapshot().panel?.items.find(item => item.id === 'push-status')?.text).toBe('推送设置已保存');
  expect(runtime.snapshot().panel?.items.find(item => item.id === 'push-failed')?.text).toContain('备用电脑');
+ expect(runtime.snapshot().panel?.items.find(item => item.id === 'push')?.options?.map(option => option.id)).toEqual(['system', 'bark', 'off']);
+ await send('settings.push.mode', { value: 'off' });
+ expect(runtime.snapshot().panel?.items.find(item => item.id === 'push')?.value).toBe('off');
+ expect(runtime.snapshot().panel?.items.some(item => item.id === 'bark-url')).toBe(false);
+ expect(saves).toHaveLength(1);
+ await send('settings.push.save');
+ expect(saves.at(-1)).toEqual({ mode: 'off', barkUrl: '' });
  expect(runtime.snapshot().panel?.items.some(item => item.id === 'language' || item.id === 'name')).toBe(false);
  runtime.dispose();
 });

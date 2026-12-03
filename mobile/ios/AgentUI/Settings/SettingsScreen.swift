@@ -53,7 +53,11 @@ struct SettingsScreen: View {
     }
 
     private var notificationSummary: String {
-        return preferences.notificationMethod == "System" ? preferences.text("系统", "System") : "Bark"
+        switch preferences.notificationMethod {
+        case "bark": "Bark"
+        case "off": preferences.text("关闭推送", "Off")
+        default: preferences.text("系统", "System")
+        }
     }
 
     private var version: String {

@@ -106,7 +106,7 @@ export function BackendManagerSheet({
   const nativeSwitch = useNativeSwitch();
   const { preference, setPreference } = useI18n();
   const font = useFontSizeSettings();
-  const push = usePushSettingsState(notificationPreference ?? { mode: 'system', barkUrl: '' }, onNotificationPreferenceSave ?? (() => {}));
+  const push = usePushSettingsState(notificationPreference ?? { mode: 'system', barkUrl: '' }, onNotificationPreferenceSave ?? (() => {}), open);
   const [confirmation, setConfirmation] = useState<{ name: string; id: string; message: string } | null>(null);
   const [draft, setDraft] = useState<BackendDraft | null>(() =>
     open && !registry.backends.length ? newBackendDraft(0) : null,
@@ -293,7 +293,7 @@ export function BackendManagerSheet({
     'settings.language': p => { if (!['system', 'zh-CN', 'en'].includes(String(p.value))) throw new Error(t('选项不可用')); setPreference(p.value as any); },
     'settings.font': p => { if (!['small', 'standard', 'large', 'extra-large'].includes(String(p.value))) throw new Error(t('选项不可用')); font.selectSize(p.value as any); },
     'settings.transport': p => { guard(); if (!['http', 'stream'].includes(String(p.value))) throw new Error(t('选项不可用')); onTransportModeChange?.(p.value as TransportMode); },
-    'settings.push.mode': p => { if (!['system', 'bark'].includes(String(p.value))) throw new Error(t('选项不可用')); push.setMode(p.value as any); push.setError(''); push.setSaved(false); },
+    'settings.push.mode': p => { const mode = p.value; if (mode !== 'system' && mode !== 'bark' && mode !== 'off') throw new Error(t('选项不可用')); push.setMode(mode); push.setError(''); push.setSaved(false); },
     'settings.push.url': p => { push.setUrl(String(p.value)); push.setError(''); push.setSaved(false); },
     'settings.push.save': () => { const result = push.save(); if (!result.saved) throw new Error(result.error); },
     'settings.update.check': () => { if (!appUpdate?.manualCheckSupported || appUpdate.checking) throw new Error(t('检查更新不可用')); appUpdate.onCheck(); },

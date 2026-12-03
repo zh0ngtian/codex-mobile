@@ -5,7 +5,7 @@ struct NotificationSettingsScreen: View {
     @Environment(AppPreferences.self) private var preferences
     @Environment(AppSession.self) private var session
     @Environment(\.dismiss) private var dismiss
-    @State private var method = "System"
+    @State private var method = "system"
     @State private var barkURL = ""
     @State private var loaded = false
     @State private var error: String?
@@ -16,11 +16,12 @@ struct NotificationSettingsScreen: View {
         Form {
             Section {
                 Picker(preferences.text("通知方式", "Delivery"), selection: $method) {
-                    Text(preferences.text("系统", "System")).tag("System")
-                    Text("Bark").tag("Bark")
+                    Text(preferences.text("系统", "System")).tag("system")
+                    Text("Bark").tag("bark")
+                    Text(preferences.text("关闭推送", "Off")).tag("off")
                 }
                 .disabled(saving)
-                if method == "Bark" {
+                if method == "bark" {
                     TextField(preferences.text("完整 Bark 地址", "Full Bark URL"), text: $barkURL,
                               prompt: Text("https://api.day.app/BARK_DEVICE_KEY").foregroundStyle(.secondary), axis: .vertical)
                         .keyboardType(.URL)
@@ -30,7 +31,7 @@ struct NotificationSettingsScreen: View {
                         .disabled(saving)
                         .privacySensitive()
                 }
-                if method == "System" {
+                if method == "system" {
                     LabeledContent(preferences.text("系统通知权限", "System notification permission"), value: authorizationTitle)
                 }
             } footer: {
@@ -80,7 +81,7 @@ struct NotificationSettingsScreen: View {
 
     private func save() async {
         let address = barkURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if method == "Bark" {
+        if method == "bark" {
             guard let components = URLComponents(string: address),
                   ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
                   let host = components.host, !host.isEmpty else {
@@ -90,7 +91,7 @@ struct NotificationSettingsScreen: View {
         }
         saving = true
         defer { saving = false }
-        guard await preferences.saveNotifications(method: method, url: address) else {
+        guard await preferences.saveNotifications(mode: method, url: address) else {
             error = preferences.settingsError ?? preferences.text("保存失败，请重试。", "Could not save. Try again.")
             return
         }

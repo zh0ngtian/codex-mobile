@@ -1,5 +1,3 @@
-export type NotificationPreference = { mode: "system" | "bark"; barkUrl: string };
-
 const RESERVED_PATHS = new Set(["push", "register", "ping", "health", "healthz", "info", "get_key", "update", "v1"]);
 
 /** 验证 Bark 服务器与设备 Key，避免误把公共 API 或带消息内容的 URL 保存为推送地址。 */

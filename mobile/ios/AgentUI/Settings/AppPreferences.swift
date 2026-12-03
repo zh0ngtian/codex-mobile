@@ -24,7 +24,11 @@ final class AppPreferences {
         if let values = snapshot.preferences {
             language = values.language == "zh-CN" ? "简体中文" : values.language == "en" ? "English" : "System"
             transport = values.transportMode == "stream" ? "Stream" : "HTTP"
-            notificationMethod = values.notificationMode == "bark" ? "Bark" : "System"
+            switch values.notificationMode {
+            case "bark": notificationMethod = "bark"
+            case "off": notificationMethod = "off"
+            default: notificationMethod = "system"
+            }
             barkConfigured = values.barkConfigured ?? false
         }
         if snapshot.panel?.id == "settings:notifications" {
@@ -49,12 +53,11 @@ final class AppPreferences {
         settingsError = text("通知设置未就绪，请重试。", "Notification settings are not ready. Try again.")
         return false
     }
-    func saveNotifications(method: String, url: String) async -> Bool {
+    func saveNotifications(mode: String, url: String) async -> Bool {
         guard let store else { return false }
-        let mode = method == "Bark" ? "bark" : "system"
         store.command("settings.push.mode", ["value": .string(mode)])
         guard await waitForNotificationField("push", value: mode) else { return false }
-        if method == "Bark" {
+        if mode == "bark" {
             store.command("settings.push.url", ["value": .string(url)])
             guard await waitForNotificationField("bark-url", value: url) else { return false }
         }
@@ -123,7 +126,7 @@ final class AppPreferences {
         accent = AgentAccent(rawValue: defaults.string(forKey: "accent") ?? "") ?? .black
         language = "System"
         transport = "HTTP"
-        notificationMethod = "System"
+        notificationMethod = "system"
         barkURL = ""
         defaults.removeObject(forKey: "barkURL")
     }

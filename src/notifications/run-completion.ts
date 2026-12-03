@@ -210,6 +210,7 @@ export function shouldNotifyFinalAnswer({
 export function requestRunCompletionNotificationPermission(
   scope: CompletionNotificationScope = currentScope(),
 ) {
+  if (readNotificationPreference(window.localStorage).mode === "off") return;
   const android = scope.JsBridge;
   if (typeof android?.requestCompletionNotificationPermission === "function") {
     try {
@@ -245,7 +246,7 @@ export function notifyRunCompleted(
   notification: RunCompletionNotification,
   scope: CompletionNotificationScope = currentScope(),
 ) {
-  if (readNotificationPreference(window.localStorage).mode === "bark") return;
+  if (readNotificationPreference(window.localStorage).mode !== "system") return;
   const android = scope.JsBridge;
   if (typeof android?.showCompletionNotification === "function") {
     try {

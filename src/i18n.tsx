@@ -342,6 +342,7 @@ const english: Record<string, string> = {
   "推送方式": "Push notifications",
   "系统推送": "System notifications",
   "Bark 推送": "Bark notifications",
+  "关闭推送": "Off",
   "系统推送会有延迟，并且可能会漏推送。": "System notifications may be delayed, and some may be missed.",
   "任务完成或需要回答时由设备网关发送 Bark 通知，App 退出后也可接收。": "Your device gateway sends Bark notifications when tasks finish or need an answer, even after this app exits.",
   "Bark 推送链接": "Bark push URL",

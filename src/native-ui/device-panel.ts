@@ -49,9 +49,10 @@ export function projectDevicePanel(c: any): NativeSnapshot['panel'] {
   if (c.font.saveError) items.push({ id: 'font-error', kind: 'text', text: t('字号已应用，但无法保存；重启后可能恢复原字号') });
   if (c.hasPush) {
    const p = c.push;
-   items.push(choice('push', t('推送方式'), p.mode, [['system', '系统推送'], ['bark', 'Bark 推送']], 'settings.push.mode'));
+   items.push(choice('push', t('推送方式'), p.mode, [['system', '系统推送'], ['bark', 'Bark 推送'], ['off', '关闭推送']], 'settings.push.mode'));
    if (p.mode === 'bark') items.push({ id: 'bark-url', kind: 'secureField', title: t('Bark 推送链接'), value: p.url, command: nativeCommand('settings.push.url') });
-   items.push({ id: 'push-hint', kind: 'text', text: t(p.mode === 'system' ? '系统推送会有延迟，并且可能会漏推送。' : '任务完成或需要回答时由设备网关发送 Bark 通知，App 退出后也可接收。') }, nativeAction('push-save', t('保存推送设置'), 'settings.push.save'));
+   if (p.mode === 'system' || p.mode === 'bark') items.push({ id: 'push-hint', kind: 'text', text: t(p.mode === 'system' ? '系统推送会有延迟，并且可能会漏推送。' : '任务完成或需要回答时由设备网关发送 Bark 通知，App 退出后也可接收。') });
+   items.push(nativeAction('push-save', t('保存推送设置'), 'settings.push.save'));
    if (p.error || p.saved) items.push({ id: 'push-status', kind: 'text', text: p.error || t('推送设置已保存') });
    if (c.failedNotificationDevices?.length) items.push({ id: 'push-failed', kind: 'text', text: t('推送设置尚未同步到：{devices}。连接恢复后自动重试；旧网关需升级。', { devices: c.failedNotificationDevices.join('、') }) });
   }
